@@ -45,15 +45,33 @@ def apply_plist_template(plist_file, version, category):
     for line in fileinput.input(plist_file, inplace=True):
         print(line.rstrip().replace("${VERSION}", version).replace("${CATEGORY}", category))
 
+def resolve_sign_identity():
+    try:
+        out = subprocess.check_output(
+            ["security", "find-identity", "-v", "-p", "codesigning"],
+            text=True, stderr=subprocess.DEVNULL
+        )
+        for preferred in ("Developer ID Application:", "Vernal Code Signing"):
+            for line in out.splitlines():
+                if preferred in line:
+                    m = re.search(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"', line)
+                    if m:
+                        return m.group(1), m.group(2)
+    except Exception:
+        pass
+    return "-", "ad-hoc pseudo identity"
+
 def sign_bundle(binary_name):
+    ident, label = resolve_sign_identity()
+    print(f"> signing bundle with {label}")
     sign_directories = ["Contents/Frameworks", "Contents/MacOS"]
     for sign_dir in sign_directories:
         resolved_dir = os.path.join(bundle_path(binary_name), sign_dir)
         for root, _dirs, files in os.walk(resolved_dir):
             for f in files:
                 path = os.path.join(root, f)
-                subprocess.run(["codesign", "--force", "-s", "-", path])
-    subprocess.run(["codesign", "--force", "-s", "-", bundle_path(binary_name)])
+                subprocess.run(["codesign", "--force", "-s", ident, path])
+    subprocess.run(["codesign", "--force", "-s", ident, bundle_path(binary_name)])
 
 def bundle_version(build_path):
     version = "UNKNOWN"
@@ -107,7 +125,6 @@ def main():
         print("> bundling dependencies")
         dylib_unhell.process(target_binary(binary_name))
 
-    print("> signing bundle with ad-hoc pseudo identity")
     sign_bundle(binary_name)
 
     print("done.")
