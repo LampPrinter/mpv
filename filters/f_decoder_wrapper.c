@@ -1017,8 +1017,13 @@ static void feed_packet(struct priv *p)
         mp_mutex_unlock(&p->cache_lock);
 
         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
-            packet->pts < start_pts - .005 && !p->has_broken_packet_pts)
-            framedrop_type = 2;
+            !p->has_broken_packet_pts)
+        {
+            if (packet->pts < start_pts - .005)
+                framedrop_type = 2;
+            else if (p->start_pts != MP_NOPTS_VALUE && framedrop_type == 0)
+                framedrop_type = 3; // hr-seek target window: keep all frames, zero delay queue
+        }
 
         p->decoder->control(p->decoder->f, VDCTRL_SET_FRAMEDROP, &framedrop_type);
     }

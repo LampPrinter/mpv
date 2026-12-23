@@ -622,8 +622,25 @@ void ao_set_gain(struct ao *ao, float gain)
             (low), (high))
 
 #define MUL_GAIN_f(d, num_samples, gain)                                        \
-    for (int n = 0; n < (num_samples); n++)                                     \
-        (d)[n] = (d)[n] * (gain)
+    do {                                                                        \
+        if ((gain) <= 1.0f) {                                                   \
+            for (int n = 0; n < (num_samples); n++)                             \
+                (d)[n] = (d)[n] * (gain);                                       \
+        } else {                                                                \
+            /* Branchless RT-safe soft-knee peak limiter above 100% volume: */  \
+            /* linear below 0.9, rational knee 0.9 + 0.1 * e / (0.1 + e)   */  \
+            for (int n = 0; n < (num_samples); n++) {                           \
+                double x = (double)(d)[n] * (gain);                             \
+                double ax = x < 0.0 ? -x : x;                                   \
+                if (ax > 0.9) {                                                 \
+                    double e = ax - 0.9;                                        \
+                    double y = 0.9 + 0.1 * (e / (0.1 + e));                     \
+                    x = x < 0.0 ? -y : y;                                       \
+                }                                                               \
+                (d)[n] = x;                                                     \
+            }                                                                   \
+        }                                                                       \
+    } while (0)
 
 static void process_plane(struct ao *ao, void *data, int num_samples)
 {
