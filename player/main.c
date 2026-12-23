@@ -257,6 +257,12 @@ static bool check_locale(void)
     return !name || strcmp(name, "C") == 0 || strcmp(name, "C.UTF-8") == 0;
 }
 
+static bool ta_report_enabled(void)
+{
+    char *enable_talloc = getenv("MPV_LEAK_REPORT");
+    return enable_talloc && strcmp(enable_talloc, "1") == 0;
+}
+
 struct MPContext *mp_create(void)
 {
     if (!check_locale()) {
@@ -267,8 +273,7 @@ struct MPContext *mp_create(void)
         return NULL;
     }
 
-    char *enable_talloc = getenv("MPV_LEAK_REPORT");
-    if (enable_talloc && strcmp(enable_talloc, "1") == 0)
+    if (ta_report_enabled())
         talloc_enable_leak_report();
 
     mp_time_init();
@@ -284,13 +289,25 @@ struct MPContext *mp_create(void)
         .thread_pool = mp_thread_pool_create(mpctx, 0, 1, 30),
         .stop_play = PT_NEXT_ENTRY,
         .play_dir = 1,
+        .scrub_chase = true,
+        .hrseek_chase_last_pts = MP_NOPTS_VALUE,
+        .hrseek_decode_pts = MP_NOPTS_VALUE,
+        .hrseek_gop_start_pts = MP_NOPTS_VALUE,
+        .hrseek_prev_shown_pts = MP_NOPTS_VALUE,
+        .scrub_chase_base_pts = MP_NOPTS_VALUE,
+        .scrub_last_target_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_seek_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_end_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_first_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_last_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_failed_pts = MP_NOPTS_VALUE,
     };
 
     mp_mutex_init(&mpctx->abort_lock);
 
     mpctx->global = talloc_zero(mpctx, struct mpv_global);
 
-    demux_packet_pool_init(mpctx->global);
+    demux_packet_pool_init(mpctx->global, mpctx);
     stats_global_init(mpctx->global);
 #if HAVE_LIBCURL
     mp_curl_global_init(mpctx->global);
@@ -462,6 +479,10 @@ int mpv_main(int argc, char *argv[])
 
     char **options = argv && argv[0] ? argv + 1 : NULL; // skips program name
     int r = mp_initialize(mpctx, options);
+#if !defined(__SANITIZE_ADDRESS__)
+    // allow fast exit on standalone player, unless leak detection is enabled
+    mpctx->quit_fast = !ta_report_enabled();
+#endif
     if (r == 0)
         mp_play_files(mpctx);
 

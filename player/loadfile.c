@@ -486,8 +486,10 @@ void reselect_demux_stream(struct MPContext *mpctx, struct track *track,
     double pts = get_current_time(mpctx);
     if (pts != MP_NOPTS_VALUE) {
         pts += get_track_seek_offset(mpctx, track);
-        if (track->type == STREAM_SUB)
-            pts -= 10.0;
+        if (track->type == STREAM_SUB) {
+            bool is_net = track->demuxer && track->demuxer->is_network;
+            pts -= is_net ? 2.0 : 10.0;
+        }
     }
     if (refresh_only)
         demuxer_refresh_track(track->demuxer, track->stream, pts);
@@ -1296,6 +1298,7 @@ static MP_THREAD_VOID open_demux_thread(void *ctx)
         .is_top_level = true,
         .allow_playlist_create = mpctx->playlist->num_entries <= 1 &&
                                  !mpctx->playlist->playlist_dir,
+        .has_initial_seek = mpctx->open_has_initial_seek,
     };
     struct demuxer *demux =
         demux_open_url(mpctx->open_url, &p, mpctx->open_cancel, mpctx->global);
@@ -1366,6 +1369,11 @@ static void start_open(struct MPContext *mpctx, char *url, int url_flags,
     mpctx->open_format = talloc_strdup(NULL, mpctx->opts->demuxer_name);
     mpctx->open_url_flags = url_flags;
     mpctx->open_for_prefetch = for_prefetch && mpctx->opts->demuxer_thread;
+    struct m_rel_time start = mpctx->opts->play_start;
+    mpctx->open_has_initial_seek = !for_prefetch &&
+        start.type != REL_TIME_NONE &&
+        !((start.type == REL_TIME_ABSOLUTE || start.type == REL_TIME_PERCENT) &&
+          start.pos <= 0);
     mpctx->demuxer_changed = false;
 
     if (mp_thread_create(&mpctx->open_thread, open_demux_thread, mpctx)) {
@@ -1823,9 +1831,15 @@ static void play_current_file(struct MPContext *mpctx)
     mp_assert(mpctx->stop_play);
     mpctx->stop_play = 0;
 
+    if (mpctx->video_out)
+        vo_set_file_loading(mpctx->video_out, true);
+
     process_hooks(mpctx, "on_before_start_file");
-    if (mpctx->stop_play || !mpctx->playlist->current)
+    if (mpctx->stop_play || !mpctx->playlist->current) {
+        if (mpctx->video_out)
+            vo_set_file_loading(mpctx->video_out, false);
         return;
+    }
 
     mpv_event_start_file start_event = {
         .playlist_entry_id = mpctx->playlist->current->id,
@@ -2059,8 +2073,11 @@ static void play_current_file(struct MPContext *mpctx)
             "Displaying cover art. Use --no-audio-display to prevent this.\n");
     }
 
-    if (!mpctx->vo_chain)
+    if (!mpctx->vo_chain) {
         handle_force_window(mpctx, true);
+        if (mpctx->video_out && vo_is_file_loading(mpctx->video_out))
+            vo_set_file_loading(mpctx->video_out, false);
+    }
 
     MP_VERBOSE(mpctx, "Starting playback...\n");
 
@@ -2139,6 +2156,11 @@ terminate_playback:
 
     process_hooks(mpctx, "on_unload");
 
+    if (mpctx->video_out)
+        vo_set_file_loading(mpctx->video_out, true);
+
+    mp_set_scrub_mode(mpctx, false);
+
     // time to uninit all, except global stuff:
     reinit_complex_filters(mpctx, true);
     uninit_audio_chain(mpctx);
@@ -2148,6 +2170,15 @@ terminate_playback:
         uninit_audio_out(mpctx);
 
     mpctx->playback_initialized = false;
+
+    if (mpctx->osd_show_pos) {
+        mpctx->osd_show_pos = false;
+        mpctx->osd_msg_visible = 0;
+        mpctx->osd_msg_next_duration = 0;
+        mpctx->osd_function = 0;
+        mpctx->osd_function_visible = 0;
+        mpctx->osd_force_update = true;
+    }
 
     uninit_demuxer(mpctx);
 
@@ -2159,8 +2190,11 @@ terminate_playback:
                      current && current->reloading;
     if (current)
         current->reloading = false;
-    if (!reloading)
+    if (!reloading && mpctx->stop_play != PT_QUIT) {
+        if (mpctx->video_out)
+            vo_set_changing_file(mpctx->video_out);
         m_config_restore_backups(mpctx->mconfig);
+    }
 
     TA_FREEP(&mpctx->filter_root);
     talloc_free(mpctx->filtered_tags);

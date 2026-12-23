@@ -244,7 +244,7 @@ void update_window_title(struct MPContext *mpctx, bool force)
         mpctx->last_window_title = talloc_steal(mpctx, title);
 
         if (mpctx->video_out)
-            vo_control(mpctx->video_out, VOCTRL_UPDATE_WINDOW_TITLE, title);
+            vo_control_async(mpctx->video_out, VOCTRL_UPDATE_WINDOW_TITLE, title);
 
         if (mpctx->ao) {
             ao_control(mpctx->ao, AOCONTROL_UPDATE_STREAM_TITLE, title);

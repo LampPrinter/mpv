@@ -90,6 +90,10 @@
 #include <windows.h>
 #endif
 
+#if HAVE_COCOA
+#include "osdep/mac/app_bridge.h"
+#endif
+
 struct command_ctx {
     // All properties, sorted by name.
     struct m_property_list properties;
@@ -111,6 +115,12 @@ struct command_ctx {
     struct sub_bitmaps overlay_osd[2];
     int overlay_osd_current;
     struct bitmap_packer *overlay_packer;
+    int overlay_packed_id;
+    bool overlay_dirty;
+    bool overlay_bitmap_dirty;
+    struct overlay_cache_entry *overlay_cache;
+    int num_overlay_cache;
+    uint64_t overlay_cache_seq;
 
     struct hook_handler **hooks;
     int num_hooks;
@@ -143,12 +153,37 @@ static const struct m_option mdata_type = {
 
 struct overlay {
     struct mp_image *source;
-    int x, y;
-    int dw, dh;
+    double x, y;
+    double dw, dh;
+    double res_x, res_y;
+    uint8_t transparency;
     enum pl_color_primaries primaries;
     enum pl_color_transfer transfer;
     float max_luma;
     bool video_colorspace;
+    bool keep_on_resize;
+    float corner_radius;
+    int z;
+    char *file;
+    int offset, stride;
+    int64_t mtime_sec, mtime_nsec;
+    off_t file_size;
+    dev_t st_dev;
+    ino_t st_ino;
+};
+
+#define OVERLAY_FILE_CACHE_MAX 24
+#define OVERLAY_FILE_CACHE_MAX_PIXELS (512 * 512)
+
+struct overlay_cache_entry {
+    char *file;
+    int offset, w, h, stride;
+    int64_t mtime_sec, mtime_nsec;
+    off_t file_size;
+    dev_t st_dev;
+    ino_t st_ino;
+    uint64_t last_used;
+    struct mp_image *image;
 };
 
 struct hook_handler {
@@ -1558,6 +1593,40 @@ static int mp_property_seeking(void *ctx, struct m_property *prop,
     if (!mpctx->playback_initialized)
         return M_PROPERTY_UNAVAILABLE;
     return m_property_bool_ro(action, arg, !mpctx->restart_complete);
+}
+
+static int mp_property_scrub_mode(void *ctx, struct m_property *prop,
+                                  int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    switch (action) {
+    case M_PROPERTY_SET:
+        mp_set_scrub_mode(mpctx, *(bool *)arg);
+        return M_PROPERTY_OK;
+    case M_PROPERTY_SWITCH:
+        mp_set_scrub_mode(mpctx, !mpctx->scrub_mode);
+        return M_PROPERTY_OK;
+    default:
+        return m_property_bool_ro(action, arg, mpctx->scrub_mode);
+    }
+}
+
+static int mp_property_scrub_chase(void *ctx, struct m_property *prop,
+                                   int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    switch (action) {
+    case M_PROPERTY_SET:
+        mpctx->scrub_chase = *(bool *)arg;
+        mp_notify_property(mpctx, "scrub-chase");
+        return M_PROPERTY_OK;
+    case M_PROPERTY_SWITCH:
+        mpctx->scrub_chase = !mpctx->scrub_chase;
+        mp_notify_property(mpctx, "scrub-chase");
+        return M_PROPERTY_OK;
+    default:
+        return m_property_bool_ro(action, arg, mpctx->scrub_chase);
+    }
 }
 
 static int mp_property_playback_abort(void *ctx, struct m_property *prop,
@@ -4765,6 +4834,8 @@ static const struct m_property mp_properties_base[] = {
     {"core-idle", mp_property_core_idle},
     {"eof-reached", mp_property_eof_reached},
     {"seeking", mp_property_seeking},
+    {"scrub-mode", mp_property_scrub_mode},
+    {"scrub-chase", mp_property_scrub_chase},
     {"playback-abort", mp_property_playback_abort},
     {"cache-speed", mp_property_cache_speed},
     {"demuxer-cache-duration", mp_property_demuxer_cache_duration},
@@ -5419,13 +5490,15 @@ static int edit_filters_osd(struct MPContext *mpctx, enum stream_type mediatype,
     return r;
 }
 
-static void recreate_overlays(struct MPContext *mpctx)
+static void recreate_overlays(struct MPContext *mpctx, bool bitmap_changed)
 {
     struct command_ctx *cmd = mpctx->command_ctx;
     int overlay_next = !cmd->overlay_osd_current;
+    struct sub_bitmaps *cur = &cmd->overlay_osd[cmd->overlay_osd_current];
     struct sub_bitmaps *new = &cmd->overlay_osd[overlay_next];
     new->format = SUBBITMAP_BGRA;
     new->change_id = 1;
+    new->bitmap_id = 0;
 
     bool valid = false;
 
@@ -5437,18 +5510,66 @@ static void recreate_overlays(struct MPContext *mpctx)
             struct sub_bitmap b = {
                 .bitmap = s->planes[0],
                 .stride = s->stride[0],
-                .w = s->w, .dw = o->dw,
-                .h = s->h, .dh = o->dh,
-                .x = o->x,
-                .y = o->y,
+                .w = s->w, .dw = (int)lrint(o->dw),
+                .h = s->h, .dh = (int)lrint(o->dh),
+                .x = (int)lrint(o->x),
+                .y = (int)lrint(o->y),
                 .bgra = {
                     .primaries = o->primaries,
                     .transfer = o->transfer,
                     .max_luma = o->max_luma,
                     .video_color_space = o->video_colorspace,
+                    .res_x = o->res_x,
+                    .res_y = o->res_y,
+                    .vx = o->x,
+                    .vy = o->y,
+                    .vdw = o->dw,
+                    .vdh = o->dh,
+                    .transparency = o->transparency,
+                    .keep_on_resize = o->keep_on_resize,
+                    .corner_radius = o->corner_radius,
+                    .corner_radius_px = o->corner_radius,
+                    .z = o->z,
                 },
             };
             MP_TARRAY_APPEND(cmd, new->parts, new->num_parts, b);
+        }
+    }
+
+    if (!bitmap_changed && new->num_parts > 0 && cur->format == SUBBITMAP_BGRA &&
+        cur->packed && cur->num_parts == new->num_parts &&
+        cur->packed->w >= cur->packed_w && cur->packed->h >= cur->packed_h)
+    {
+        bool match = true;
+        for (int n = 0; n < new->num_parts; n++) {
+            if (new->parts[n].w != cur->parts[n].w ||
+                new->parts[n].h != cur->parts[n].h)
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            talloc_free(new->packed);
+            new->packed = mp_image_new_ref(cur->packed);
+            if (new->packed) {
+                new->packed_w = cur->packed_w;
+                new->packed_h = cur->packed_h;
+                for (int n = 0; n < new->num_parts; n++) {
+                    new->parts[n].src_x = cur->parts[n].src_x;
+                    new->parts[n].src_y = cur->parts[n].src_y;
+                    new->parts[n].bitmap = cur->parts[n].bitmap;
+                    new->parts[n].stride = cur->parts[n].stride;
+                }
+                if (!cur->bitmap_id) {
+                    if (++cmd->overlay_packed_id == 0)
+                        cmd->overlay_packed_id = 1;
+                    cur->bitmap_id = cmd->overlay_packed_id;
+                }
+                new->bitmap_id = cur->bitmap_id;
+                valid = true;
+                goto done;
+            }
         }
     }
 
@@ -5501,11 +5622,15 @@ static void recreate_overlays(struct MPContext *mpctx)
         b->src_y = pos.y;
     }
 
+    if (++cmd->overlay_packed_id == 0)
+        cmd->overlay_packed_id = 1;
+    new->bitmap_id = cmd->overlay_packed_id;
     valid = true;
 done:
     if (!valid) {
         new->format = SUBBITMAP_EMPTY;
         new->num_parts = 0;
+        new->bitmap_id = 0;
     }
 
     osd_set_bitmaps(mpctx->osd, OSDTYPE_EXTERNAL2, new);
@@ -5513,8 +5638,20 @@ done:
     cmd->overlay_osd_current = overlay_next;
 }
 
+static void flush_deferred_overlays(struct MPContext *mpctx)
+{
+    struct command_ctx *cmd = mpctx->command_ctx;
+    if (!cmd->overlay_dirty)
+        return;
+    bool bitmap_changed = cmd->overlay_bitmap_dirty;
+    cmd->overlay_dirty = false;
+    cmd->overlay_bitmap_dirty = false;
+    recreate_overlays(mpctx, bitmap_changed);
+}
+
 // Set overlay with the given ID to the contents as described by "new".
-static void replace_overlay(struct MPContext *mpctx, int id, struct overlay *new)
+static void replace_overlay(struct MPContext *mpctx, int id, struct overlay *new,
+                            bool bitmap_changed, bool defer)
 {
     struct command_ctx *cmd = mpctx->command_ctx;
     mp_assert(id >= 0);
@@ -5527,9 +5664,13 @@ static void replace_overlay(struct MPContext *mpctx, int id, struct overlay *new
     struct overlay *ptr = &cmd->overlays[id];
 
     talloc_free(ptr->source);
+    talloc_free(ptr->file);
     *ptr = *new;
 
-    recreate_overlays(mpctx);
+    cmd->overlay_dirty = true;
+    cmd->overlay_bitmap_dirty |= bitmap_changed;
+    if (!defer)
+        flush_deferred_overlays(mpctx);
 }
 
 static bool
@@ -5556,28 +5697,164 @@ fread_pic(FILE *fp, mp_image_t *dst, size_t bytesPerLine, size_t h, size_t strid
     return bytesRead == expectedBytes;
 }
 
+static struct mp_image *overlay_cache_lookup(struct command_ctx *cmdctx,
+                                             const char *file, int offset,
+                                             int w, int h, int stride,
+                                             const struct stat *st,
+                                             int64_t mtime_sec,
+                                             int64_t mtime_nsec)
+{
+    for (int i = 0; i < cmdctx->num_overlay_cache; i++) {
+        struct overlay_cache_entry *e = &cmdctx->overlay_cache[i];
+        if (e->image && e->file && strcmp(e->file, file) == 0 &&
+            e->offset == offset && e->w == w && e->h == h &&
+            e->stride == stride && e->st_dev == st->st_dev &&
+            e->st_ino == st->st_ino && e->file_size == st->st_size &&
+            e->mtime_sec == mtime_sec && e->mtime_nsec == mtime_nsec)
+        {
+            e->last_used = ++cmdctx->overlay_cache_seq;
+            return mp_image_new_ref(e->image);
+        }
+    }
+    return NULL;
+}
+
+static void overlay_cache_store(struct command_ctx *cmdctx,
+                                const char *file, int offset,
+                                int w, int h, int stride,
+                                const struct stat *st,
+                                int64_t mtime_sec, int64_t mtime_nsec,
+                                struct mp_image *img)
+{
+    if (!img || !file || !file[0] || (int64_t)w * h > OVERLAY_FILE_CACHE_MAX_PIXELS)
+        return;
+
+    struct mp_image *ref = mp_image_new_ref(img);
+    if (!ref)
+        return;
+
+    int slot = -1;
+    bool replace_same = false;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < cmdctx->num_overlay_cache; i++) {
+        struct overlay_cache_entry *e = &cmdctx->overlay_cache[i];
+        if (e->file && strcmp(e->file, file) == 0 && e->offset == offset) {
+            bool same_stat = e->st_dev == st->st_dev && e->st_ino == st->st_ino &&
+                             e->file_size == st->st_size &&
+                             e->mtime_sec == mtime_sec && e->mtime_nsec == mtime_nsec;
+            if (!same_stat || (e->w == w && e->h == h && e->stride == stride)) {
+                slot = i;
+                replace_same = true;
+                break;
+            }
+        }
+        if (e->last_used < oldest) {
+            oldest = e->last_used;
+            slot = i;
+        }
+    }
+
+    if (slot < 0 || (!replace_same && cmdctx->num_overlay_cache < OVERLAY_FILE_CACHE_MAX)) {
+        slot = cmdctx->num_overlay_cache;
+        MP_TARRAY_GROW(cmdctx, cmdctx->overlay_cache, slot);
+        cmdctx->overlay_cache[slot] = (struct overlay_cache_entry){0};
+        cmdctx->num_overlay_cache++;
+    }
+
+    struct overlay_cache_entry *e = &cmdctx->overlay_cache[slot];
+    talloc_free(e->image);
+    talloc_free(e->file);
+    *e = (struct overlay_cache_entry){
+        .file = talloc_strdup(NULL, file),
+        .offset = offset,
+        .w = w,
+        .h = h,
+        .stride = stride,
+        .mtime_sec = mtime_sec,
+        .mtime_nsec = mtime_nsec,
+        .file_size = st->st_size,
+        .st_dev = st->st_dev,
+        .st_ino = st->st_ino,
+        .last_used = ++cmdctx->overlay_cache_seq,
+        .image = ref,
+    };
+}
+
+static void update_overlay_in_place(struct MPContext *mpctx, struct overlay *old,
+                                    double x, double y, double dw, double dh,
+                                    double res_x, double res_y,
+                                    uint8_t transparency,
+                                    enum pl_color_primaries primaries,
+                                    enum pl_color_transfer transfer,
+                                    float max_luma, bool video_colorspace,
+                                    bool keep_on_resize, float corner_radius,
+                                    int z, bool defer)
+{
+    struct command_ctx *cmdctx = mpctx->command_ctx;
+    if (old->x == x && old->y == y && old->dw == dw && old->dh == dh &&
+        old->res_x == res_x && old->res_y == res_y &&
+        old->transparency == transparency &&
+        old->primaries == primaries && old->transfer == transfer &&
+        old->max_luma == max_luma && old->video_colorspace == video_colorspace &&
+        old->keep_on_resize == keep_on_resize &&
+        old->corner_radius == corner_radius && old->z == z)
+    {
+        if (!defer)
+            flush_deferred_overlays(mpctx);
+        return;
+    }
+    old->x = x;
+    old->y = y;
+    old->dw = dw;
+    old->dh = dh;
+    old->res_x = res_x;
+    old->res_y = res_y;
+    old->transparency = transparency;
+    old->primaries = primaries;
+    old->transfer = transfer;
+    old->max_luma = max_luma;
+    old->video_colorspace = video_colorspace;
+    old->keep_on_resize = keep_on_resize;
+    old->corner_radius = corner_radius;
+    old->z = z;
+    cmdctx->overlay_dirty = true;
+    if (!defer)
+        flush_deferred_overlays(mpctx);
+}
+
 static void cmd_overlay_add(void *pcmd)
 {
     struct mp_cmd_ctx *cmd = pcmd;
     struct MPContext *mpctx = cmd->mpctx;
-    int id = cmd->args[0].v.i, x = cmd->args[1].v.i, y = cmd->args[2].v.i;
+    int id = cmd->args[0].v.i;
+    double x = cmd->args[1].v.d, y = cmd->args[2].v.d;
     char *file = cmd->args[3].v.s;
     int offset = cmd->args[4].v.i;
     char *fmt = cmd->args[5].v.s;
     int w = cmd->args[6].v.i, h = cmd->args[7].v.i, stride = cmd->args[8].v.i;
-    int dw = cmd->args[9].v.i, dh = cmd->args[10].v.i;
+    double dw = cmd->args[9].v.d, dh = cmd->args[10].v.d;
     bool video_colorspace = cmd->args[11].v.b;
     float max_luma = cmd->args[12].v.f;
     int primaries = cmd->args[13].v.i, transfer = cmd->args[14].v.i;
+    double res_x = cmd->args[15].v.d, res_y = cmd->args[16].v.d;
+    int alpha = cmd->args[17].v.i;
+    bool defer = cmd->args[18].v.b;
+    bool keep_on_resize = cmd->args[19].v.b;
+    float corner_radius = cmd->args[20].v.f;
+    int z = cmd->args[21].v.i;
+    uint8_t transparency = (uint8_t)(255 - MPCLAMP(alpha, 0, 255));
 
     // video_colorspace overrides explicit tags
     if (video_colorspace)
         primaries = transfer = 0;
 
-    if (dw <= 0)
-        dw = w;
-    if (dh <= 0)
-        dh = h;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(dw) || !isfinite(dh) ||
+        !isfinite(res_x) || !isfinite(res_y) || !isfinite(corner_radius))
+    {
+        MP_ERR(mpctx, "overlay-add: non-finite geometry parameter\n");
+        goto error;
+    }
+
     if (strcmp(fmt, "bgra") != 0) {
         MP_ERR(mpctx, "overlay-add: unsupported OSD format '%s'\n", fmt);
         goto error;
@@ -5586,6 +5863,40 @@ static void cmd_overlay_add(void *pcmd)
         MP_ERR(mpctx, "overlay-add: invalid id %d\n", id);
         goto error;
     }
+
+    struct command_ctx *cmdctx = mpctx->command_ctx;
+
+    // Fast path: empty file "" updates an existing overlay's alpha/geometry
+    // directly in place with zero stat(), file I/O, allocation, or texture upload.
+    if (file[0] == '\0') {
+        if (id >= cmdctx->num_overlays || !cmdctx->overlays[id].source) {
+            MP_ERR(mpctx, "overlay-add: empty file for non-existent id %d\n", id);
+            goto error;
+        }
+        struct overlay *old = &cmdctx->overlays[id];
+        if (w <= 0)
+            w = old->source->w;
+        if (h <= 0)
+            h = old->source->h;
+        if (dw <= 0)
+            dw = w;
+        if (dh <= 0)
+            dh = h;
+        if (w != old->source->w || h != old->source->h) {
+            MP_ERR(mpctx, "overlay-add: dimension mismatch on in-place update for id %d\n", id);
+            goto error;
+        }
+        update_overlay_in_place(mpctx, old, x, y, dw, dh, res_x, res_y,
+                                transparency, primaries, transfer, max_luma,
+                                video_colorspace, keep_on_resize, corner_radius,
+                                z, defer);
+        return;
+    }
+
+    if (dw <= 0)
+        dw = w;
+    if (dh <= 0)
+        dh = h;
     if (w <= 0 || h <= 0 || stride / 4 < w || (stride % 4) || offset < 0) {
         MP_ERR(mpctx, "overlay-add: inconsistent parameters\n");
         goto error;
@@ -5594,19 +5905,104 @@ static void cmd_overlay_add(void *pcmd)
     // The source is memory, an fd or a file, never the fuzzer input.
     goto error;
 #endif
+    bool is_file_path = file[0] != '@' && file[0] != '&';
+    bool stat_ok = false;
+    struct stat st = {0};
+    int64_t mtime_sec = 0, mtime_nsec = 0;
+    if (is_file_path && stat(file, &st) == 0 && S_ISREG(st.st_mode)) {
+        stat_ok = true;
+#if defined(__APPLE__)
+        mtime_sec = st.st_mtimespec.tv_sec;
+        mtime_nsec = st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+        mtime_sec = st.st_mtim.tv_sec;
+        mtime_nsec = st.st_mtim.tv_nsec;
+#else
+        mtime_sec = st.st_mtime;
+#endif
+    }
+
+    if (stat_ok && id < cmdctx->num_overlays) {
+        struct overlay *old = &cmdctx->overlays[id];
+        if (old->source && old->file && strcmp(old->file, file) == 0 &&
+            old->offset == offset && old->stride == stride &&
+            old->source->w == w && old->source->h == h &&
+            old->st_dev == st.st_dev && old->st_ino == st.st_ino &&
+            old->file_size == st.st_size &&
+            old->mtime_sec == mtime_sec && old->mtime_nsec == mtime_nsec)
+        {
+            update_overlay_in_place(mpctx, old, x, y, dw, dh, res_x, res_y,
+                                    transparency, primaries, transfer, max_luma,
+                                    video_colorspace, keep_on_resize,
+                                    corner_radius, z, defer);
+            return;
+        }
+    }
+
+    if (stat_ok) {
+        struct mp_image *cached = overlay_cache_lookup(cmdctx, file, offset,
+                                                       w, h, stride, &st,
+                                                       mtime_sec, mtime_nsec);
+        if (cached) {
+            struct overlay overlay = {
+                .source = cached,
+                .x = x,
+                .y = y,
+                .dw = dw,
+                .dh = dh,
+                .res_x = res_x,
+                .res_y = res_y,
+                .transparency = transparency,
+                .primaries = primaries,
+                .transfer = transfer,
+                .max_luma = max_luma,
+                .video_colorspace = video_colorspace,
+                .keep_on_resize = keep_on_resize,
+                .corner_radius = corner_radius,
+                .z = z,
+                .file = talloc_strdup(NULL, file),
+                .offset = offset,
+                .stride = stride,
+                .mtime_sec = mtime_sec,
+                .mtime_nsec = mtime_nsec,
+                .file_size = st.st_size,
+                .st_dev = st.st_dev,
+                .st_ino = st.st_ino,
+            };
+            replace_overlay(mpctx, id, &overlay, true, defer);
+            return;
+        }
+    }
+
     struct overlay overlay = {
         .source = mp_image_alloc(IMGFMT_BGRA, w, h),
         .x = x,
         .y = y,
         .dw = dw,
         .dh = dh,
+        .res_x = res_x,
+        .res_y = res_y,
+        .transparency = transparency,
         .primaries = primaries,
         .transfer = transfer,
         .max_luma = max_luma,
         .video_colorspace = video_colorspace,
+        .keep_on_resize = keep_on_resize,
+        .corner_radius = corner_radius,
+        .z = z,
+        .file = stat_ok ? talloc_strdup(NULL, file) : NULL,
+        .offset = offset,
+        .stride = stride,
+        .mtime_sec = mtime_sec,
+        .mtime_nsec = mtime_nsec,
+        .file_size = st.st_size,
+        .st_dev = st.st_dev,
+        .st_ino = st.st_ino,
     };
-    if (!overlay.source)
+    if (!overlay.source) {
+        talloc_free(overlay.file);
         goto error;
+    }
     int fd = -1;
     void *p = NULL;
     if (file[0] == '@') {
@@ -5631,18 +6027,45 @@ static void cmd_overlay_add(void *pcmd)
                    h, overlay.source->stride[0], stride);
         open_or_read_err = 0;
     } else if (fp) {
+        if (is_file_path && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            stat_ok = true;
+#if defined(__APPLE__)
+            mtime_sec = st.st_mtimespec.tv_sec;
+            mtime_nsec = st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+            mtime_sec = st.st_mtim.tv_sec;
+            mtime_nsec = st.st_mtim.tv_nsec;
+#else
+            mtime_sec = st.st_mtime;
+#endif
+            overlay.mtime_sec = mtime_sec;
+            overlay.mtime_nsec = mtime_nsec;
+            overlay.file_size = st.st_size;
+            overlay.st_dev = st.st_dev;
+            overlay.st_ino = st.st_ino;
+            if (!overlay.file)
+                overlay.file = talloc_strdup(NULL, file);
+        }
         open_or_read_err = !fread_pic(fp, overlay.source, bytesPerLine, h, stride, offset);
         fclose(fp);
     }
     if (open_or_read_err) {
         MP_ERR(mpctx, "overlay-add: could not open or read '%s'\n", file);
         talloc_free(overlay.source);
+        talloc_free(overlay.file);
         goto error;
     }
 
-    replace_overlay(mpctx, id, &overlay);
+    if (stat_ok) {
+        overlay_cache_store(cmdctx, file, offset, w, h, stride, &st,
+                            mtime_sec, mtime_nsec, overlay.source);
+    }
+
+    replace_overlay(mpctx, id, &overlay, true, defer);
     return;
 error:
+    if (!defer)
+        flush_deferred_overlays(mpctx);
     cmd->success = false;
 }
 
@@ -5652,18 +6075,29 @@ static void cmd_overlay_remove(void *p)
     struct MPContext *mpctx = cmd->mpctx;
     struct command_ctx *cmdctx = mpctx->command_ctx;
     int id = cmd->args[0].v.i;
-    if (id >= 0 && id < cmdctx->num_overlays)
-        replace_overlay(mpctx, id, &(struct overlay){0});
+    bool defer = cmd->args[1].v.b;
+    if (id >= 0 && id < cmdctx->num_overlays && cmdctx->overlays[id].source) {
+        replace_overlay(mpctx, id, &(struct overlay){0}, true, defer);
+    } else if (!defer) {
+        flush_deferred_overlays(mpctx);
+    }
 }
 
 static void overlay_uninit(struct MPContext *mpctx)
 {
     struct command_ctx *cmd = mpctx->command_ctx;
-    if (!mpctx->osd)
-        return;
     for (int id = 0; id < cmd->num_overlays; id++)
-        replace_overlay(mpctx, id, &(struct overlay){0});
-    osd_set_bitmaps(mpctx->osd, OSDTYPE_EXTERNAL2, NULL);
+        replace_overlay(mpctx, id, &(struct overlay){0}, true, true);
+    for (int i = 0; i < cmd->num_overlay_cache; i++) {
+        talloc_free(cmd->overlay_cache[i].image);
+        talloc_free(cmd->overlay_cache[i].file);
+    }
+    TA_FREEP(&cmd->overlay_cache);
+    cmd->num_overlay_cache = 0;
+    cmd->overlay_dirty = false;
+    cmd->overlay_bitmap_dirty = false;
+    if (mpctx->osd)
+        osd_set_bitmaps(mpctx->osd, OSDTYPE_EXTERNAL2, NULL);
     for (int n = 0; n < 2; n++)
         mp_image_unrefp(&cmd->overlay_osd[n].packed);
 }
@@ -5684,6 +6118,7 @@ static void cmd_osd_overlay(void *p)
         .z      = cmd->args[5].v.i,
         .hidden = cmd->args[6].v.b,
         .out_rc = cmd->args[7].v.b ? rc : NULL,
+        .keep_on_resize = cmd->args[8].v.b,
     };
 
     osd_set_external(mpctx->osd, &ov);
@@ -6341,6 +6776,9 @@ static void cmd_quit(void *p)
     mpctx->stop_play = PT_QUIT;
     mpctx->quit_custom_rc = cmd->args[0].v.i;
     mpctx->has_quit_custom_rc = true;
+#if HAVE_COCOA
+    cocoa_prepare_quit();
+#endif
     mp_wakeup_core(mpctx);
 }
 
@@ -7401,6 +7839,9 @@ static void cmd_apply_profile(void *p)
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
 
+    if (mpctx->stop_play == PT_QUIT)
+        return;
+
     char *profile = cmd->args[0].v.s;
     int mode = cmd->args[1].v.i;
     if (mode == 0) {
@@ -7922,7 +8363,8 @@ const struct mp_cmd_def mp_cmds[] = {
                 {"scaled", 1},
                 {"subtitles", 2},
                 {"osd", 4},
-                {"window", 1|2|4}),
+                {"window", 1|2|4},
+                {"thumbnail", 32}),
                 OPTDEF_INT(2)},
              {"format", OPT_CHOICE(v.i,
                 {"bgr0", 0},
@@ -8090,16 +8532,16 @@ const struct mp_cmd_def mp_cmds[] = {
         .vararg = true },
 
     { "overlay-add", cmd_overlay_add, { {"id", OPT_INT(v.i)},
-                                        {"x", OPT_INT(v.i)},
-                                        {"y", OPT_INT(v.i)},
+                                        {"x", OPT_DOUBLE(v.d)},
+                                        {"y", OPT_DOUBLE(v.d)},
                                         {"file", OPT_STRING(v.s)},
                                         {"offset", OPT_INT(v.i)},
                                         {"fmt", OPT_STRING(v.s)},
                                         {"w", OPT_INT(v.i)},
                                         {"h", OPT_INT(v.i)},
                                         {"stride", OPT_INT(v.i)},
-                                        {"dw", OPT_INT(v.i), OPTDEF_INT(0)},
-                                        {"dh", OPT_INT(v.i), OPTDEF_INT(0)},
+                                        {"dw", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
+                                        {"dh", OPT_DOUBLE(v.d), OPTDEF_DOUBLE(0)},
                                         {"video_colorspace", OPT_BOOL(v.b),
                                             OPTDEF_INT(0)},
                                         {"max_luma", OPT_FLOAT(v.f),
@@ -8107,8 +8549,20 @@ const struct mp_cmd_def mp_cmds[] = {
                                         {"primaries", OPT_CHOICE_C(v.i, pl_csp_prim_names),
                                             OPTDEF_INT(PL_COLOR_PRIM_UNKNOWN)},
                                         {"transfer", OPT_CHOICE_C(v.i, pl_csp_trc_names),
-                                            OPTDEF_INT(PL_COLOR_TRC_UNKNOWN)}, }},
-    { "overlay-remove", cmd_overlay_remove, { {"id", OPT_INT(v.i)} } },
+                                            OPTDEF_INT(PL_COLOR_TRC_UNKNOWN)},
+                                        {"res_x", OPT_DOUBLE(v.d),
+                                            M_RANGE(0, 100000), OPTDEF_DOUBLE(0)},
+                                        {"res_y", OPT_DOUBLE(v.d),
+                                            M_RANGE(0, 100000), OPTDEF_DOUBLE(0)},
+                                        {"alpha", OPT_INT(v.i),
+                                            M_RANGE(0, 255), OPTDEF_INT(255)},
+                                        {"defer", OPT_BOOL(v.b), OPTDEF_INT(0)},
+                                        {"keep_on_resize", OPT_BOOL(v.b), OPTDEF_INT(0)},
+                                        {"corner_radius", OPT_FLOAT(v.f),
+                                            M_RANGE(-10000, 10000), OPTDEF_FLOAT(0)},
+                                        {"z", OPT_INT(v.i), OPTDEF_INT(INT_MAX)}, }},
+    { "overlay-remove", cmd_overlay_remove, { {"id", OPT_INT(v.i)},
+                                              {"defer", OPT_BOOL(v.b), OPTDEF_INT(0)}, } },
 
     { "osd-overlay", cmd_osd_overlay,
         {
@@ -8120,6 +8574,7 @@ const struct mp_cmd_def mp_cmds[] = {
             {"z", OPT_INT(v.i), OPTDEF_INT(0)},
             {"hidden", OPT_BOOL(v.b), OPTDEF_INT(0)},
             {"compute_bounds", OPT_BOOL(v.b), OPTDEF_INT(0)},
+            {"keep_on_resize", OPT_BOOL(v.b), OPTDEF_INT(0)},
         },
         .is_noisy = true,
     },
@@ -8563,7 +9018,7 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
 
     if (flags & UPDATE_VIDEO) {
         if (mpctx->video_out) {
-            vo_control(mpctx->video_out, VOCTRL_UPDATE_RENDER_OPTS, NULL);
+            vo_control_async(mpctx->video_out, VOCTRL_UPDATE_RENDER_OPTS, NULL);
             mp_wakeup_core(mpctx);
         }
     }
@@ -8615,7 +9070,22 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
 
     if (opt_ptr == &opts->playback_speed || opt_ptr == &opts->playback_pitch ||
         opt_ptr == &opts->pitch_correction) {
+        double prev_speed = mpctx->audio_speed;
         update_playback_speed(mpctx);
+        // While paused, defer the audio-buffer refresh seek until unpause so
+        // rapid speed taps never trigger repeated exact seeks (and if speed
+        // returns to its pre-pause value before unpause, skip the seek entirely).
+        if (mpctx->opts->pause && mpctx->ao_chain &&
+            mpctx->audio_status >= STATUS_READY &&
+            mpctx->audio_status < STATUS_EOF)
+        {
+            if (!mpctx->speed_change_while_paused) {
+                mpctx->paused_audio_speed = prev_speed;
+                mpctx->speed_change_while_paused = true;
+            }
+            if (opt_ptr != &opts->playback_speed)
+                mpctx->paused_audio_speed = -1.0; // force refresh on pitch/correction change
+        }
         mp_wakeup_core(mpctx);
     }
 

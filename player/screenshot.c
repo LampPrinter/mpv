@@ -48,6 +48,7 @@
 #define MODE_SCALED 1
 #define MODE_SUBTITLES 2
 #define MODE_OSD 4
+#define MODE_THUMBNAIL 32
 
 typedef struct screenshot_ctx {
     struct MPContext *mpctx;
@@ -356,15 +357,17 @@ static struct mp_image *screenshot_get(struct MPContext *mpctx, int mode,
     vo_wait_frame(mpctx->video_out); // important for each-frame mode
 
     bool use_sw = mpctx->opts->screenshot_sw;
-    bool scaled = mode & MODE_SCALED;
-    bool subs = mode & MODE_SUBTITLES;
-    bool osd = mode & MODE_OSD;
+    bool thumbnail = mode & MODE_THUMBNAIL;
+    bool scaled = !thumbnail && (mode & MODE_SCALED);
+    bool subs = !thumbnail && (mode & MODE_SUBTITLES);
+    bool osd = !thumbnail && (mode & MODE_OSD);
     struct voctrl_screenshot ctrl = {
         .scaled = scaled,
         .subs = subs,
         .osd = osd,
-        .high_bit_depth = high_depth && imgopts->high_bit_depth,
-        .native_csp = image_writer_flexible_csp(imgopts),
+        .high_bit_depth = !thumbnail && high_depth && imgopts->high_bit_depth,
+        .native_csp = !thumbnail && image_writer_flexible_csp(imgopts),
+        .max_dim = thumbnail ? 640 : 0,
     };
     if (!use_sw)
         vo_control(mpctx->video_out, VOCTRL_SCREENSHOT, &ctrl);
@@ -423,7 +426,7 @@ static struct mp_image *screenshot_get(struct MPContext *mpctx, int mode,
     if (!image)
         return NULL;
 
-    if (use_sw && mode != 0)
+    if (use_sw && (mode & ~MODE_THUMBNAIL) != 0)
         add_osd(mpctx, image, mode);
     mp_image_params_guess_csp(&image->params);
     return image;
@@ -479,6 +482,43 @@ static struct mp_image *screenshot_get_rgb(struct MPContext *mpctx, int mode,
     struct mp_image *mpi = screenshot_get(mpctx, mode, high_depth);
     if (!mpi)
         return NULL;
+    if (mode & MODE_THUMBNAIL) {
+        int d_w, d_h;
+        mp_image_params_get_dsize(&mpi->params, &d_w, &d_h);
+        if (d_w > 640 || d_h > 640) {
+            int tw = d_w, th = d_h;
+            if (tw >= th) {
+                th = MPMAX(2, (int)((int64_t)th * 640 / tw) & ~1);
+                tw = 640;
+            } else {
+                tw = MPMAX(2, (int)((int64_t)tw * 640 / th) & ~1);
+                th = 640;
+            }
+            struct mp_image_params p = {
+                .imgfmt = format,
+                .w = tw,
+                .h = th,
+                .p_w = 1,
+                .p_h = 1,
+            };
+            mp_image_params_guess_csp(&p);
+            struct mp_image *dst = mp_image_alloc(p.imgfmt, p.w, p.h);
+            if (dst) {
+                mp_image_copy_attributes(dst, mpi);
+                dst->params = p;
+                struct mp_sws_context *sws = mp_sws_alloc(NULL);
+                sws->log = mpctx->log;
+                mp_sws_enable_cmdline_opts(sws, mpctx->global);
+                bool ok = mp_sws_scale(sws, dst, mpi) >= 0;
+                talloc_free(sws);
+                talloc_free(mpi);
+                if (ok)
+                    return dst;
+                talloc_free(dst);
+                return NULL;
+            }
+        }
+    }
     struct mp_image *res = convert_image(mpi, format, mpctx->global,
                                          mpctx->log);
     talloc_free(mpi);

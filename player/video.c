@@ -79,6 +79,8 @@ int reinit_video_filters(struct MPContext *mpctx)
     if (!vo_c)
         return 0;
 
+    mp_scrub_cache_clear(mpctx);
+
     if (!recreate_video_filters(mpctx))
         return -1;
 
@@ -162,6 +164,7 @@ static void vo_chain_uninit(struct vo_chain *vo_c)
 
 void uninit_video_chain(struct MPContext *mpctx)
 {
+    mp_scrub_cache_clear(mpctx);
     if (mpctx->vo_chain) {
         reset_video_state(mpctx);
         vo_chain_uninit(mpctx->vo_chain);
@@ -433,9 +436,18 @@ static void handle_new_frame(struct MPContext *mpctx)
             frame_time = mpctx->next_pts_unrounded - mpctx->video_pts_unrounded;
         }
     }
-    mpctx->time_frame += frame_time / mpctx->video_speed;
-    if (mpctx->ao_chain)
+    if (mpctx->ao_chain && mpctx->audio_status == STATUS_PLAYING &&
+        mpctx->ao && !ao_untimed(mpctx->ao) && !mpctx->display_sync_active)
+    {
+        double prev_wall = audio_media_to_wall(mpctx, mpctx->delay);
         mpctx->delay -= frame_time;
+        double new_wall = audio_media_to_wall(mpctx, mpctx->delay);
+        mpctx->time_frame += prev_wall - new_wall;
+    } else {
+        mpctx->time_frame += frame_time / mpctx->video_speed;
+        if (mpctx->ao_chain)
+            mpctx->delay -= frame_time;
+    }
     if (mpctx->video_status >= STATUS_PLAYING)
         adjust_sync(mpctx, mpctx->next_pts_unrounded, frame_time);
     MP_TRACE(mpctx, "frametime=%5.3f\n", frame_time);
@@ -472,6 +484,9 @@ static int get_req_frames(struct MPContext *mpctx, bool eof)
     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
         return 1;
 
+    if (mpctx->scrub_mode && mpctx->paused)
+        return 1;
+
     // Normally require at least 2 frames, so we can compute a frame duration.
     int min = 2;
 
@@ -504,6 +519,586 @@ static void add_new_frame(struct MPContext *mpctx, struct mp_image *frame)
 static bool have_new_frame(struct MPContext *mpctx, bool eof)
 {
     return mpctx->num_next_frames >= get_req_frames(mpctx, eof);
+}
+
+// Bidirectional decoded frame cache for smooth forward & backward trackpad/seekbar
+// scrubbing while paused in scrub-mode + scrub-chase. Freed immediately when
+// leaving scrub-mode or unloading video.
+#define SCRUB_CACHE_MAX_BYTES  ((size_t)512 * 1024 * 1024)
+#define SCRUB_CACHE_MAX_FRAMES 160
+
+static size_t scrub_frame_approx_bytes(const struct mp_image *img)
+{
+    if (!img)
+        return 0;
+    size_t sz = (size_t)mp_image_approx_byte_size((struct mp_image *)img);
+    int fmt = img->params.hw_subfmt ? img->params.hw_subfmt : img->imgfmt;
+    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(fmt);
+    if (desc.num_planes > 0 && img->w > 0 && img->h > 0) {
+        size_t est = 0;
+        for (int p = 0; p < desc.num_planes; p++) {
+            size_t pw = ((size_t)img->w + (1u << desc.xs[p]) - 1) >> desc.xs[p];
+            size_t ph = ((size_t)img->h + (1u << desc.ys[p]) - 1) >> desc.ys[p];
+            est += pw * ph * ((desc.bpp[p] + 7) / 8);
+        }
+        if (est > sz)
+            sz = est;
+    } else if (img->w > 0 && img->h > 0) {
+        size_t fallback = (size_t)img->w * (size_t)img->h * 3;
+        if (fallback > sz)
+            sz = fallback;
+    }
+    return MPMAX(sz, (size_t)(256 * 1024));
+}
+
+static void scrub_cache_trim_spans(struct MPContext *mpctx)
+{
+    if (mpctx->num_scrub_cache <= 0) {
+        mpctx->num_scrub_spans = 0;
+        return;
+    }
+    double lo = mpctx->scrub_cache[0].pts;
+    double hi = mpctx->scrub_cache[mpctx->num_scrub_cache - 1].pts;
+    int out = 0;
+    for (int i = 0; i < mpctx->num_scrub_spans; i++) {
+        struct scrub_cache_span sp = mpctx->scrub_spans[i];
+        if (sp.start < lo)
+            sp.start = lo;
+        if (sp.end > hi)
+            sp.end = hi;
+        if (sp.end >= sp.start - 0.01) {
+            if (sp.end < sp.start)
+                sp.end = sp.start;
+            mpctx->scrub_spans[out++] = sp;
+        }
+    }
+    mpctx->num_scrub_spans = out;
+}
+
+void mp_scrub_cache_clear(struct MPContext *mpctx)
+{
+    for (int i = 0; i < mpctx->num_scrub_cache; i++)
+        talloc_free(mpctx->scrub_cache[i].img);
+    talloc_free(mpctx->scrub_cache);
+    mpctx->scrub_cache = NULL;
+    mpctx->num_scrub_cache = 0;
+    mpctx->cap_scrub_cache = 0;
+    mpctx->scrub_cache_bytes = 0;
+    mpctx->num_scrub_spans = 0;
+    mp_image_unrefp(&mpctx->scrub_cache_pending_img);
+    mpctx->scrub_cache_displayed = false;
+    mpctx->scrub_last_target_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_dir = 0;
+    mpctx->scrub_prefetch_active = false;
+    mpctx->scrub_prefetch_seek_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_end_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_first_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_last_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_failed_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_dec_keyframe_only = false;
+}
+
+void mp_scrub_cache_add_span(struct MPContext *mpctx, double start, double end)
+{
+    if (start == MP_NOPTS_VALUE || end == MP_NOPTS_VALUE || end < start)
+        return;
+
+    const double merge_gap = 0.35;
+    struct scrub_cache_span cur = { .start = start, .end = end };
+
+    // Merge with any overlapping or near-adjacent existing spans
+    int out = 0;
+    bool inserted = false;
+    struct scrub_cache_span merged[MP_ARRAY_SIZE(mpctx->scrub_spans) + 1];
+    for (int i = 0; i < mpctx->num_scrub_spans; i++) {
+        struct scrub_cache_span sp = mpctx->scrub_spans[i];
+        if (sp.end + merge_gap < cur.start) {
+            merged[out++] = sp;
+        } else if (cur.end + merge_gap < sp.start) {
+            if (!inserted) {
+                merged[out++] = cur;
+                inserted = true;
+            }
+            merged[out++] = sp;
+        } else {
+            cur.start = MPMIN(cur.start, sp.start);
+            cur.end = MPMAX(cur.end, sp.end);
+        }
+    }
+    if (!inserted)
+        merged[out++] = cur;
+
+    int max_spans = MP_ARRAY_SIZE(mpctx->scrub_spans);
+    if (out > max_spans) {
+        double anchor = mpctx->scrub_last_target_pts != MP_NOPTS_VALUE
+                        ? mpctx->scrub_last_target_pts : end;
+        int drop = 0;
+        double best_dist = -1.0;
+        for (int i = 0; i < out; i++) {
+            double mid = 0.5 * (merged[i].start + merged[i].end);
+            double d = fabs(mid - anchor);
+            if (d > best_dist) {
+                best_dist = d;
+                drop = i;
+            }
+        }
+        for (int i = drop; i < out - 1; i++)
+            merged[i] = merged[i + 1];
+        out--;
+    }
+
+    memcpy(mpctx->scrub_spans, merged, (size_t)out * sizeof(merged[0]));
+    mpctx->num_scrub_spans = out;
+    scrub_cache_trim_spans(mpctx);
+}
+
+static void scrub_cache_insert(struct MPContext *mpctx, struct mp_image *img, bool force)
+{
+    struct vo *vo = mpctx->video_out;
+    if (!img || img->pts == MP_NOPTS_VALUE || !vo || !vo->config_ok || !vo->params)
+        return;
+    if (!mp_image_params_static_equal(&img->params, vo->params))
+        return;
+    // VideoToolbox CVPixelBuffers are IOSurface-backed and safe to retain in
+    // scrub_cache, whereas fixed-pool hwdecs (VAAPI/NVDEC/D3D11) can starve.
+    if (IMGFMT_IS_HWACCEL(img->imgfmt) && img->imgfmt != IMGFMT_VIDEOTOOLBOX)
+        return;
+
+    size_t bytes = scrub_frame_approx_bytes(img);
+    size_t max_frames = SCRUB_CACHE_MAX_BYTES / bytes;
+    if (max_frames > SCRUB_CACHE_MAX_FRAMES)
+        max_frames = SCRUB_CACHE_MAX_FRAMES;
+    if (max_frames < 12)
+        max_frames = 12;
+
+    double min_gap = MPCLAMP(7.0 / (double)max_frames, 0.035, 0.30);
+
+    // Binary search for insertion position (sorted ascending by pts)
+    int lo = 0, hi = mpctx->num_scrub_cache;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (mpctx->scrub_cache[mid].pts < img->pts)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    int idx = lo;
+
+    // Deduplicate existing frame at the same PTS
+    if (idx < mpctx->num_scrub_cache &&
+        fabs(mpctx->scrub_cache[idx].pts - img->pts) < 0.005)
+        return;
+    if (idx > 0 &&
+        fabs(mpctx->scrub_cache[idx - 1].pts - img->pts) < 0.005)
+        return;
+
+    if (!force) {
+        if (idx > 0 && (img->pts - mpctx->scrub_cache[idx - 1].pts) < min_gap)
+            return;
+        if (idx < mpctx->num_scrub_cache &&
+            (mpctx->scrub_cache[idx].pts - img->pts) < min_gap)
+            return;
+    }
+
+    // Evict frames furthest behind the active scrub direction/target to stay within budget
+    double anchor = (mpctx->scrub_last_target_pts != MP_NOPTS_VALUE)
+                    ? mpctx->scrub_last_target_pts : img->pts;
+    while (mpctx->num_scrub_cache > 0 &&
+           (mpctx->scrub_cache_bytes + bytes > SCRUB_CACHE_MAX_BYTES ||
+            mpctx->num_scrub_cache >= SCRUB_CACHE_MAX_FRAMES))
+    {
+        int last = mpctx->num_scrub_cache - 1;
+        int evict;
+        if (mpctx->scrub_dir < 0 &&
+            mpctx->scrub_cache[last].pts > anchor + 0.5 &&
+            mpctx->scrub_cache[last].pts > img->pts + 0.5)
+        {
+            evict = last;
+        } else if (mpctx->scrub_dir > 0 &&
+                   mpctx->scrub_cache[0].pts < anchor - 0.5 &&
+                   mpctx->scrub_cache[0].pts < img->pts - 0.5)
+        {
+            evict = 0;
+        } else {
+            double d0 = fabs(mpctx->scrub_cache[0].pts - anchor);
+            double dl = fabs(mpctx->scrub_cache[last].pts - anchor);
+            evict = (dl >= d0) ? last : 0;
+        }
+
+        talloc_free(mpctx->scrub_cache[evict].img);
+        mpctx->scrub_cache_bytes -= mpctx->scrub_cache[evict].approx_bytes;
+        if (evict == 0) {
+            if (last > 0) {
+                memmove(&mpctx->scrub_cache[0], &mpctx->scrub_cache[1],
+                        (size_t)last * sizeof(mpctx->scrub_cache[0]));
+            }
+            if (idx > 0)
+                idx--;
+        }
+        mpctx->num_scrub_cache--;
+        scrub_cache_trim_spans(mpctx);
+    }
+
+    if (mpctx->num_scrub_cache >= mpctx->cap_scrub_cache) {
+        int new_cap = mpctx->cap_scrub_cache ? mpctx->cap_scrub_cache * 2 : 32;
+        if (new_cap > SCRUB_CACHE_MAX_FRAMES)
+            new_cap = SCRUB_CACHE_MAX_FRAMES;
+        if (new_cap <= mpctx->num_scrub_cache)
+            return;
+        MP_RESIZE_ARRAY(NULL, mpctx->scrub_cache, new_cap);
+        mpctx->cap_scrub_cache = new_cap;
+    }
+
+    struct mp_image *ref = mp_image_new_ref(img);
+    if (!ref)
+        return;
+
+    if (idx < mpctx->num_scrub_cache) {
+        memmove(&mpctx->scrub_cache[idx + 1], &mpctx->scrub_cache[idx],
+                (size_t)(mpctx->num_scrub_cache - idx) * sizeof(mpctx->scrub_cache[0]));
+    }
+    mpctx->scrub_cache[idx] = (struct scrub_cache_entry){
+        .pts = img->pts,
+        .img = ref,
+        .approx_bytes = bytes,
+    };
+    mpctx->num_scrub_cache++;
+    mpctx->scrub_cache_bytes += bytes;
+}
+
+static bool scrub_cache_pts_covered(struct MPContext *mpctx, double target_pts)
+{
+    for (int i = 0; i < mpctx->num_scrub_spans; i++) {
+        if (target_pts >= mpctx->scrub_spans[i].start - 0.08 &&
+            target_pts <= mpctx->scrub_spans[i].end + 0.08)
+            return true;
+    }
+    if (mpctx->hrseek_active &&
+        mpctx->hrseek_gop_start_pts != MP_NOPTS_VALUE &&
+        mpctx->hrseek_decode_pts != MP_NOPTS_VALUE &&
+        target_pts >= mpctx->hrseek_gop_start_pts - 0.08 &&
+        target_pts <= mpctx->hrseek_decode_pts + 0.04)
+        return true;
+    if (mpctx->scrub_prefetch_active &&
+        mpctx->scrub_prefetch_first_pts != MP_NOPTS_VALUE &&
+        mpctx->scrub_prefetch_last_pts != MP_NOPTS_VALUE &&
+        target_pts >= mpctx->scrub_prefetch_first_pts - 0.08 &&
+        target_pts <= mpctx->scrub_prefetch_last_pts + 0.04)
+        return true;
+    return false;
+}
+
+struct scrub_cache_entry *mp_scrub_cache_lookup(struct MPContext *mpctx, double target_pts)
+{
+    struct vo *vo = mpctx->video_out;
+    if (!vo || !vo->config_ok || !vo->params || mpctx->num_scrub_cache <= 0 ||
+        target_pts == MP_NOPTS_VALUE)
+        return NULL;
+    if (!scrub_cache_pts_covered(mpctx, target_pts))
+        return NULL;
+
+    int lo = 0, hi = mpctx->num_scrub_cache;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (mpctx->scrub_cache[mid].pts < target_pts)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+
+    struct scrub_cache_entry *best = NULL;
+    double best_diff = 1e9;
+    if (lo > 0) {
+        double d = fabs(mpctx->scrub_cache[lo - 1].pts - target_pts);
+        if (d < best_diff) {
+            best_diff = d;
+            best = &mpctx->scrub_cache[lo - 1];
+        }
+    }
+    if (lo < mpctx->num_scrub_cache) {
+        double d = fabs(mpctx->scrub_cache[lo].pts - target_pts);
+        if (d < best_diff) {
+            best_diff = d;
+            best = &mpctx->scrub_cache[lo];
+        }
+    }
+    if (!best || best_diff > 0.50)
+        return NULL;
+    if (!best->img || !mp_image_params_static_equal(&best->img->params, vo->params))
+        return NULL;
+    return best;
+}
+
+bool mp_scrub_cache_has_hit(struct MPContext *mpctx, double target_pts)
+{
+    return mp_scrub_cache_lookup(mpctx, target_pts) != NULL;
+}
+
+// Push a decoded/cached frame to the VO during paused scrub-mode without
+// waiting on vsync or disrupting audio/subtitle state.
+static bool push_scrub_frame_to_vo(struct MPContext *mpctx, struct mp_image *img,
+                                   bool update_chase_ts)
+{
+    struct vo *vo = mpctx->video_out;
+    if (!vo || !vo->config_ok || !vo->params || !img)
+        return false;
+    if (!mp_image_params_static_equal(&img->params, vo->params))
+        return false;
+    if (!vo_is_ready_for_frame(vo, -1))
+        return false;
+
+    struct mp_image *ref = mp_image_new_ref(img);
+    if (!ref)
+        return false;
+
+    struct m_geometry *gm = &vo->opts->video_crop;
+    if (gm->xy_valid || (gm->wh_valid && (gm->w > 0 || gm->h > 0))) {
+        struct mp_image_params p = ref->params;
+        m_rect_apply(&p.crop, p.w, p.h, gm);
+        if (mp_image_crop_valid(&p))
+            ref->params.crop = p.crop;
+    }
+
+    struct vo_frame dummy = {
+        .pts = mp_time_ns(),
+        .duration = -1,
+        .still = true,
+        .can_drop = false,
+        .display_synced = false,
+        .discontinuous = true,
+        .num_vsyncs = 1,
+        .num_frames = 1,
+        .frames = { ref },
+    };
+    struct vo_frame *frame = vo_frame_ref(&dummy);
+    talloc_free(ref);
+    vo_queue_frame(vo, frame);
+    if (update_chase_ts) {
+        mpctx->hrseek_chase_shown = true;
+        mpctx->hrseek_chase_last_ns = mp_time_ns();
+        if (img->pts != MP_NOPTS_VALUE)
+            mpctx->hrseek_chase_last_pts = img->pts;
+    }
+    return true;
+}
+
+static void push_scrub_chase_frame(struct MPContext *mpctx, struct mp_image *img)
+{
+    push_scrub_frame_to_vo(mpctx, img, true);
+}
+
+bool mp_scrub_present_cached_frame(struct MPContext *mpctx, struct mp_image *img)
+{
+    struct vo *vo = mpctx->video_out;
+    if (!vo || !vo->config_ok || !vo->params || !img)
+        return false;
+    if (!mp_image_params_static_equal(&img->params, vo->params))
+        return false;
+
+    if (mpctx->scrub_cache_displayed && mpctx->video_pts != MP_NOPTS_VALUE &&
+        img->pts != MP_NOPTS_VALUE && fabs(img->pts - mpctx->video_pts) < 1e-4 &&
+        !mpctx->scrub_cache_pending_img)
+        return true;
+
+    if (push_scrub_frame_to_vo(mpctx, img, false)) {
+        mp_image_unrefp(&mpctx->scrub_cache_pending_img);
+        return true;
+    }
+
+    // VO is mid-render; hold the latest cached frame and flush on VO wakeup.
+    mp_image_setrefp(&mpctx->scrub_cache_pending_img, img);
+    vo_request_wakeup_on_done(vo);
+    return true;
+}
+
+static void flush_scrub_cache_pending(struct MPContext *mpctx)
+{
+    if (!mpctx->scrub_cache_pending_img)
+        return;
+    if (push_scrub_frame_to_vo(mpctx, mpctx->scrub_cache_pending_img, false))
+        mp_image_unrefp(&mpctx->scrub_cache_pending_img);
+}
+
+// Silently pre-decode the previous GOP into scrub_cache while the user is
+// scrubbing backward through cached frames, eliminating GOP-boundary stalls.
+void mp_scrub_maybe_start_prefetch(struct MPContext *mpctx, double target_pts)
+{
+    if (!mpctx->scrub_mode || !mpctx->scrub_chase || !mpctx->paused ||
+        mpctx->play_dir <= 0 || mpctx->scrub_prefetch_active ||
+        mpctx->hrseek_active || mpctx->scrub_dir >= 0)
+        return;
+    if (!mpctx->demuxer || !mpctx->demuxer->seekable || target_pts == MP_NOPTS_VALUE)
+        return;
+    if (!mpctx->vo_chain || mpctx->vo_chain->is_sparse ||
+        !mpctx->vo_chain->track || !mpctx->vo_chain->track->dec)
+        return;
+    if (mpctx->ao_chain && mpctx->audio_status > STATUS_SYNCING)
+        return;
+
+    // Locate the contiguous covered span containing target_pts
+    int span_idx = -1;
+    for (int i = 0; i < mpctx->num_scrub_spans; i++) {
+        if (target_pts >= mpctx->scrub_spans[i].start - 0.15 &&
+            target_pts <= mpctx->scrub_spans[i].end + 0.15)
+        {
+            span_idx = i;
+            break;
+        }
+    }
+    if (span_idx < 0)
+        return;
+
+    struct scrub_cache_span sp = mpctx->scrub_spans[span_idx];
+    double start_time = get_start_time(mpctx, 1);
+    if (sp.start <= start_time + 0.1)
+        return;
+    if (mpctx->scrub_prefetch_failed_pts != MP_NOPTS_VALUE &&
+        fabs(sp.start - mpctx->scrub_prefetch_failed_pts) < 0.05)
+        return;
+
+    double span_len = MPMAX(0.0, sp.end - sp.start);
+    double trigger_margin = MPCLAMP(span_len * 0.75, 3.5, 6.0);
+    if (target_pts - sp.start > trigger_margin)
+        return;
+
+    double prefetch_seek_pts = MPMAX(start_time, sp.start - 0.5);
+    if (span_idx > 0 && mpctx->scrub_spans[span_idx - 1].end >= prefetch_seek_pts - 0.15)
+        return;
+
+    // On network streams, only prefetch inside already-cached RAM demuxer ranges.
+    if (mpctx->demuxer->is_network) {
+        bool cached = false;
+        struct demux_reader_state rs;
+        demux_get_reader_state(mpctx->demuxer, &rs);
+        for (int i = 0; i < rs.num_seek_ranges; i++) {
+            if (prefetch_seek_pts >= rs.seek_ranges[i].start &&
+                sp.start <= rs.seek_ranges[i].end)
+            {
+                cached = true;
+                break;
+            }
+        }
+        if (!cached)
+            return;
+    }
+
+    if (!demux_seek(mpctx->demuxer, prefetch_seek_pts, SEEK_HR | SEEK_BLOCK)) {
+        mpctx->scrub_prefetch_failed_pts = sp.start;
+        return;
+    }
+
+    bool dec_scrub = false;
+    mpctx->scrub_dec_keyframe_only = false;
+    mp_decoder_wrapper_control(mpctx->vo_chain->track->dec,
+                               VDCTRL_SET_SCRUB_MODE, &dec_scrub);
+    mp_filter_reset(mpctx->vo_chain->filter->f);
+    for (int n = 0; n < mpctx->num_next_frames; n++)
+        mp_image_unrefp(&mpctx->next_frames[n]);
+    mpctx->num_next_frames = 0;
+    mp_image_unrefp(&mpctx->saved_frame);
+
+    demux_block_reading(mpctx->demuxer, false);
+    if (mpctx->opts->hr_seek_framedrop)
+        mp_decoder_wrapper_set_start_pts(mpctx->vo_chain->track->dec, sp.start);
+
+    mpctx->scrub_prefetch_active = true;
+    mpctx->scrub_prefetch_seek_pts = prefetch_seek_pts;
+    mpctx->scrub_prefetch_end_pts = sp.start;
+    mpctx->scrub_prefetch_first_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_last_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_cache_displayed = true;
+    MP_VERBOSE(mpctx, "scrub-prefetch start: seek=%.3f -> end=%.3f (target=%.3f)\n",
+               prefetch_seek_pts, sp.start, target_pts);
+    mp_wakeup_core(mpctx);
+}
+
+static void pump_scrub_prefetch(struct MPContext *mpctx)
+{
+    if (!mpctx->scrub_prefetch_active)
+        return;
+    if (!mpctx->scrub_mode || !mpctx->scrub_chase || !mpctx->paused ||
+        mpctx->play_dir <= 0 || !mpctx->vo_chain || mpctx->vo_chain->is_sparse)
+    {
+        mpctx->scrub_prefetch_active = false;
+        return;
+    }
+
+    struct vo_chain *vo_c = mpctx->vo_chain;
+    struct vo *vo = vo_c->vo;
+    int decoded = 0;
+    while (decoded < 16) {
+        struct mp_frame frame = mp_pin_out_read(vo_c->filter->f->pins[1]);
+        if (frame.type == MP_FRAME_NONE) {
+            if (vo_c->filter->got_output_eof) {
+                if (mpctx->scrub_prefetch_first_pts != MP_NOPTS_VALUE &&
+                    mpctx->scrub_prefetch_last_pts >= mpctx->scrub_prefetch_first_pts)
+                {
+                    mp_scrub_cache_add_span(mpctx, mpctx->scrub_prefetch_first_pts,
+                                            mpctx->scrub_prefetch_last_pts);
+                }
+                mpctx->scrub_prefetch_active = false;
+            }
+            return;
+        }
+        if (frame.type == MP_FRAME_EOF) {
+            if (mpctx->scrub_prefetch_first_pts != MP_NOPTS_VALUE &&
+                mpctx->scrub_prefetch_last_pts >= mpctx->scrub_prefetch_first_pts)
+            {
+                mp_scrub_cache_add_span(mpctx, mpctx->scrub_prefetch_first_pts,
+                                        mpctx->scrub_prefetch_last_pts);
+            }
+            mpctx->scrub_prefetch_active = false;
+            return;
+        }
+        if (frame.type != MP_FRAME_VIDEO) {
+            mp_frame_unref(&frame);
+            mpctx->scrub_prefetch_active = false;
+            return;
+        }
+
+        struct mp_image *img = frame.data;
+        decoded++;
+
+        if (!vo || !vo->config_ok || !vo->params ||
+            !mp_image_params_static_equal(&img->params, vo->params))
+        {
+            talloc_free(img);
+            mpctx->scrub_prefetch_active = false;
+            return;
+        }
+
+        double pts = img->pts;
+        if (pts != MP_NOPTS_VALUE) {
+            if (mpctx->scrub_prefetch_first_pts == MP_NOPTS_VALUE) {
+                if (pts >= mpctx->scrub_prefetch_end_pts - 0.05) {
+                    mpctx->scrub_prefetch_failed_pts = mpctx->scrub_prefetch_end_pts;
+                    talloc_free(img);
+                    mpctx->scrub_prefetch_active = false;
+                    return;
+                }
+                mpctx->scrub_prefetch_first_pts = pts;
+                mpctx->scrub_prefetch_last_pts = pts;
+                scrub_cache_insert(mpctx, img, true);
+            } else {
+                if (pts > mpctx->scrub_prefetch_last_pts)
+                    mpctx->scrub_prefetch_last_pts = pts;
+                bool reached_end = pts >= mpctx->scrub_prefetch_end_pts - 0.02;
+                scrub_cache_insert(mpctx, img, reached_end);
+                if (reached_end) {
+                    mp_scrub_cache_add_span(mpctx, mpctx->scrub_prefetch_first_pts, pts);
+                    talloc_free(img);
+                    mpctx->scrub_prefetch_active = false;
+                    MP_VERBOSE(mpctx, "scrub-prefetch complete: [%.3f .. %.3f] (%d frames, %.1f MiB)\n",
+                               mpctx->scrub_prefetch_first_pts, pts,
+                               mpctx->num_scrub_cache,
+                               mpctx->scrub_cache_bytes / (1024.0 * 1024.0));
+                    return;
+                }
+            }
+        }
+        talloc_free(img);
+    }
+    mp_wakeup_core(mpctx);
 }
 
 // Fill mpctx->next_frames[] with a newly filtered or decoded image.
@@ -574,7 +1169,56 @@ static int video_output_image(struct MPContext *mpctx, bool *logical_eof)
             {
                 /* just skip - but save in case it was the last frame */
                 mp_image_setrefp(&mpctx->saved_frame, img);
+                if (mpctx->scrub_mode && mpctx->scrub_chase && mpctx->paused &&
+                    mpctx->play_dir > 0 && !mpctx->hrseek_backstep &&
+                    !mpctx->hrseek_lastframe)
+                {
+                    if (img->pts != MP_NOPTS_VALUE) {
+                        mpctx->hrseek_decode_pts = img->pts;
+                        bool first_in_gop = (mpctx->hrseek_gop_start_pts == MP_NOPTS_VALUE);
+                        if (first_in_gop)
+                            mpctx->hrseek_gop_start_pts = img->pts;
+                        scrub_cache_insert(mpctx, img, first_in_gop);
+                    }
+                    bool moving_forward =
+                        mpctx->hrseek_prev_shown_pts == MP_NOPTS_VALUE ||
+                        hrseek_pts >= mpctx->hrseek_prev_shown_pts - 0.05;
+                    bool past_prev =
+                        mpctx->hrseek_prev_shown_pts == MP_NOPTS_VALUE ||
+                        (img->pts != MP_NOPTS_VALUE &&
+                         img->pts >= mpctx->hrseek_prev_shown_pts - 0.05);
+                    if (moving_forward && past_prev) {
+                        int64_t now_ns = mp_time_ns();
+                        bool first_preview = !mpctx->hrseek_chase_shown &&
+                            (mpctx->hrseek_prev_shown_pts == MP_NOPTS_VALUE ||
+                             img->pts == MP_NOPTS_VALUE ||
+                             img->pts > mpctx->hrseek_prev_shown_pts + 0.04);
+                        bool monotonic = mpctx->hrseek_chase_shown &&
+                            img->pts != MP_NOPTS_VALUE &&
+                            (mpctx->hrseek_chase_last_pts == MP_NOPTS_VALUE ||
+                             img->pts > mpctx->hrseek_chase_last_pts + 0.005);
+                        if (first_preview ||
+                            (monotonic &&
+                             now_ns - mpctx->hrseek_chase_last_ns >= MP_TIME_MS_TO_NS(22)))
+                        {
+                            push_scrub_chase_frame(mpctx, img);
+                        }
+                    }
+                }
             } else {
+                if (hrseek && mpctx->scrub_mode && mpctx->scrub_chase && mpctx->paused &&
+                    mpctx->play_dir > 0 && !mpctx->hrseek_backstep &&
+                    !mpctx->hrseek_lastframe && img->pts != MP_NOPTS_VALUE)
+                {
+                    mpctx->hrseek_decode_pts = img->pts;
+                    if (mpctx->hrseek_gop_start_pts == MP_NOPTS_VALUE)
+                        mpctx->hrseek_gop_start_pts = img->pts;
+                    scrub_cache_insert(mpctx, img, true);
+                    if (img->pts >= mpctx->hrseek_gop_start_pts) {
+                        mp_scrub_cache_add_span(mpctx, mpctx->hrseek_gop_start_pts,
+                                                img->pts);
+                    }
+                }
                 if (hrseek && mpctx->hrseek_backstep) {
                     if (mpctx->saved_frame) {
                         add_new_frame(mpctx, mpctx->saved_frame);
@@ -655,6 +1299,14 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
         double pts = mpctx->next_frames[0]->pts;
         if (apts != MP_NOPTS_VALUE && pts != MP_NOPTS_VALUE)
             mpctx->delay = apts + opts->audio_delay - pts;
+        if (mpctx->ao_chain)
+            mpctx->ao_chain->resync_delay = false;
+    } else if (mpctx->audio_status == STATUS_PLAYING &&
+               mpctx->ao_chain && mpctx->ao_chain->resync_delay)
+    {
+        mpctx->ao_chain->resync_delay = false;
+        if (!ao_untimed(mpctx->ao))
+            mpctx->delay = audio_wall_to_media(mpctx, ao_get_delay(mpctx->ao) - mpctx->time_frame);
     }
 
     if (mpctx->video_status < STATUS_READY && mpctx->audio_status != STATUS_PLAYING) {
@@ -663,9 +1315,8 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
         // don't touch the timing
     } else if (mpctx->audio_status == STATUS_PLAYING && !ao_untimed(mpctx->ao)) {
         double buffered_audio = ao_get_delay(mpctx->ao);
-
-        double predicted = mpctx->delay / mpctx->video_speed +
-                           mpctx->time_frame;
+        double delay_wall = audio_media_to_wall(mpctx, mpctx->delay);
+        double predicted = delay_wall + mpctx->time_frame;
         double difference = buffered_audio - predicted;
         MP_STATS(mpctx, "value %f audio-diff", difference);
 
@@ -680,7 +1331,7 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
             buffered_audio = predicted + difference / opts->autosync;
         }
 
-        mpctx->time_frame = buffered_audio - mpctx->delay / mpctx->video_speed;
+        mpctx->time_frame = buffered_audio - delay_wall;
     } else {
         /* If we're more than 200 ms behind the right playback
          * position, don't try to speed up display of following
@@ -696,7 +1347,9 @@ static void update_avsync_before_frame(struct MPContext *mpctx)
 }
 
 // Update the A/V sync difference when a new video frame is being shown.
-static void update_av_diff(struct MPContext *mpctx, double offset)
+// wall_offset is how many wall-clock seconds in the future the frame will be
+// shown.
+static void update_av_diff(struct MPContext *mpctx, double wall_offset)
 {
     struct MPOpts *opts = mpctx->opts;
 
@@ -709,10 +1362,10 @@ static void update_av_diff(struct MPContext *mpctx, double offset)
     if (mpctx->vo_chain && mpctx->vo_chain->is_sparse)
         return;
 
-    double a_pos = playing_audio_pts(mpctx);
+    double a_pos = playing_audio_pts_at(mpctx, wall_offset);
     if (a_pos != MP_NOPTS_VALUE && mpctx->video_pts != MP_NOPTS_VALUE) {
         mpctx->last_av_difference = a_pos - mpctx->video_pts_unrounded
-                                  + opts->audio_delay + offset;
+                                  + opts->audio_delay;
     }
 
     if (fabs(mpctx->last_av_difference) > 0.5 && !mpctx->drop_message_shown) {
@@ -751,7 +1404,7 @@ static double calc_best_speed(double vsync, double frame,
     return -1;
 }
 
-static double find_best_speed(struct MPContext *mpctx, double vsync)
+static double find_best_speed(struct MPContext *mpctx, double vsync, double speed)
 {
     double total = 0;
     int num = 0;
@@ -759,7 +1412,7 @@ static double find_best_speed(struct MPContext *mpctx, double vsync)
         double dur = mpctx->past_frames[n].approx_duration;
         if (dur <= 0)
             continue;
-        double best = calc_best_speed(vsync, dur / mpctx->opts->playback_speed,
+        double best = calc_best_speed(vsync, dur / speed,
                                  mpctx->opts->sync_max_video_change / 100,
                                  mpctx->opts->sync_max_factor);
         if (best <= 0)
@@ -869,9 +1522,26 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
         mpctx->video_status < STATUS_PLAYING)
         return;
 
-    if (opts->playback_speed != mpctx->display_sync_speed) {
+    // Estimate the video position, so we can query both the audio speed and
+    // A/V difference at the time this frame will actually be displayed.
+    double time_left = sync_start ? MPMAX(mpctx->time_frame, 0) : vo_get_delay(vo);
+
+    double eff_speed = opts->playback_speed;
+    if (mpctx->ao_chain && mpctx->audio_status == STATUS_PLAYING &&
+        mpctx->ao && !ao_untimed(mpctx->ao))
+    {
+        double a_speed = audio_playing_base_speed_at(mpctx,
+            isnan(time_left) ? 0.0 : time_left);
+        if (a_speed > 0)
+            eff_speed = a_speed;
+    }
+
+    bool speed_draining = mpctx->audio_status == STATUS_PLAYING &&
+        fabs(eff_speed - opts->playback_speed) > 1e-3 * MPMAX(1.0, opts->playback_speed);
+
+    if (fabs(eff_speed - mpctx->display_sync_speed) > 1e-3 * MPMAX(1.0, eff_speed)) {
         mpctx->display_sync_error = 0.0;
-        mpctx->display_sync_speed = opts->playback_speed;
+        mpctx->display_sync_speed = eff_speed;
     }
 
     bool resample = mode == VS_DISP_RESAMPLE || mode == VS_DISP_RESAMPLE_VDROP ||
@@ -889,13 +1559,16 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
         return;
 
     double approx_duration = MPMAX(0, mpctx->past_frames[0].approx_duration);
-    double adjusted_duration = approx_duration / opts->playback_speed;
-    if (adjusted_duration > 0.5)
+    double adjusted_duration = approx_duration / eff_speed;
+    // Duplicate timestamps can result in a zero duration. Fall back to normal
+    // timing rather than dividing by zero when computing virtual vsyncs below,
+    // which would pass NaN timestamps to the VO.
+    if (adjusted_duration <= 0 || adjusted_duration > 0.5)
         return;
 
     mpctx->speed_factor_v = 1.0;
     if (mode != VS_DISP_VDROP)
-        mpctx->speed_factor_v = find_best_speed(mpctx, vsync);
+        mpctx->speed_factor_v = find_best_speed(mpctx, vsync, eff_speed);
 
     // Determine for how many vsyncs a frame should be displayed. This can be
     // e.g. 2 for 30hz on a 60hz display. It can also be 0 if the video
@@ -915,11 +1588,6 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     double av_diff = mpctx->last_av_difference;
     MP_STATS(mpctx, "value %f avdiff", av_diff);
 
-    // Estimate the video position, so we can calculate a good A/V difference
-    // value below. This is used to estimate A/V drift. The first display
-    // synced frame is shown at its target time, time_frame from now.
-    double time_left = sync_start ? MPMAX(mpctx->time_frame, 0) : vo_get_delay(vo);
-
     // Intended number of additional display frames to drop (<0) or repeat (>0)
     int drop_repeat = 0;
 
@@ -927,7 +1595,7 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     // Tolerate some desync to avoid frame dropping due to jitter. Without
     // display timing the difference is stale, and only a shown frame brings
     // the timing back.
-    av_diff /= opts->playback_speed;
+    av_diff /= eff_speed;
     if (drop && !isnan(time_left) && fabs(av_diff) >= 0.020 &&
         fabs(av_diff) / vsync >= 1)
         drop_repeat = -av_diff / vsync; // round towards 0
@@ -958,11 +1626,15 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
     // Without display timing it is unknown when the frame will be displayed,
     // keep the last A/V difference.
     if (!isnan(time_left))
-        update_av_diff(mpctx, time_left * opts->playback_speed);
+        update_av_diff(mpctx, time_left);
 
     mpctx->past_frames[0].num_vsyncs = num_vsyncs;
 
-    if (resample || mode == VS_DISP_ADROP || mode == VS_DISP_TEMPO) {
+    if (speed_draining) {
+        mpctx->audio_drift_compensation = 0.0;
+        mpctx->avd_filtered = 0.0;
+        mpctx->speed_factor_a = mpctx->speed_factor_v;
+    } else if (resample || mode == VS_DISP_ADROP || mode == VS_DISP_TEMPO) {
         adjust_audio_drift_compensation(mpctx, num_vsyncs * vsync);
     } else {
         mpctx->speed_factor_a = 1.0;
@@ -1015,8 +1687,7 @@ static void schedule_frame(struct MPContext *mpctx, struct vo_frame *frame)
             update_playback_speed(mpctx);
         }
 
-        update_av_diff(mpctx, mpctx->time_frame > 0 ?
-            mpctx->time_frame * mpctx->video_speed : 0);
+        update_av_diff(mpctx, mpctx->time_frame > 0 ? mpctx->time_frame : 0);
     }
 }
 
@@ -1113,6 +1784,10 @@ void write_video(struct MPContext *mpctx)
         vo_c->filter->reconfig_happened = false;
     }
 
+    flush_scrub_cache_pending(mpctx);
+    if (mpctx->scrub_prefetch_active)
+        pump_scrub_prefetch(mpctx);
+
     // Actual playback starts when both audio and video are ready.
     if (mpctx->video_status == STATUS_READY)
         return;
@@ -1187,6 +1862,9 @@ void write_video(struct MPContext *mpctx)
             if (mpctx->time_frame <= 0 || !has_frame) {
                 MP_VERBOSE(mpctx, "video EOF reached\n");
                 mpctx->video_status = STATUS_EOF;
+                osd_set_subs_frozen(mpctx->osd, false);
+                if (vo_is_file_loading(vo))
+                    vo_set_file_loading(vo, false);
             }
         }
 
@@ -1257,6 +1935,7 @@ void write_video(struct MPContext *mpctx)
                 info->name, p->w, p->h, extra, mp_imgfmt_to_name(p->imgfmt), sfmt);
         MP_VERBOSE(mpctx, "VO: Description: %s\n", info->description);
 
+        mp_scrub_cache_clear(mpctx);
         int vo_r = vo_reconfig2(vo, mpctx->next_frames[0]);
         if (vo_r < 0) {
             mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
@@ -1324,7 +2003,12 @@ void write_video(struct MPContext *mpctx)
     if (opts->untimed || (vo->driver->caps & VO_CAP_UNTIMED))
         diff = -1; // disable frame dropping and aspects of frame timing
     if (diff >= 0) {
-        diff /= mpctx->video_speed;
+        double speed = (mpctx->ao_chain && mpctx->audio_status == STATUS_PLAYING &&
+                        mpctx->ao && !ao_untimed(mpctx->ao) &&
+                        !mpctx->display_sync_active)
+                       ? audio_speed_at_media(mpctx, mpctx->delay)
+                       : mpctx->video_speed;
+        diff /= speed;
         frame->duration = MP_TIME_S_TO_NS(MPCLAMP(diff, 0, 10));
     }
 
@@ -1356,7 +2040,12 @@ void write_video(struct MPContext *mpctx)
             vo_wait_frame(vo);
             MP_VERBOSE(mpctx, "first video frame after restart shown\n");
         }
+        osd_set_subs_frozen(mpctx->osd, false);
+    } else if (osd_get_subs_frozen(mpctx->osd)) {
+        osd_set_subs_frozen(mpctx->osd, false);
     }
+    if (vo_is_file_loading(vo))
+        vo_set_file_loading(vo, false);
 
     mp_notify(mpctx, MPV_EVENT_TICK, NULL);
 
@@ -1391,5 +2080,7 @@ error:
     uninit_video_chain(mpctx);
     error_on_track(mpctx, track);
     handle_force_window(mpctx, true);
+    if (mpctx->video_out && vo_is_file_loading(mpctx->video_out))
+        vo_set_file_loading(mpctx->video_out, false);
     mp_wakeup_core(mpctx);
 }

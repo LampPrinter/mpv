@@ -447,19 +447,26 @@ static void sadd_osd_status(char **buffer, struct MPContext *mpctx, int level)
         talloc_free(text);
     } else if (level >= 2) {
         bool fractions = mpctx->opts->osd_fractions;
-        char sym[10];
-        get_current_osd_sym(mpctx, sym, sizeof(sym));
-        saddf(buffer, "%s ", sym);
         char *custom_msg = mpctx->opts->osd_status_msg;
         if (custom_msg && level == 3) {
+            char sym[10];
+            get_current_osd_sym(mpctx, sym, sizeof(sym));
+            saddf(buffer, "%s ", sym);
             char *text = mp_property_expand_escaped_string(mpctx, custom_msg);
             *buffer = talloc_strdup_append(*buffer, text);
             talloc_free(text);
         } else {
-            sadd_hhmmssff(buffer, get_playback_time(mpctx), fractions);
+            double pos = get_playback_time(mpctx);
+            double len = get_time_length(mpctx);
+            if (pos == MP_NOPTS_VALUE && (level < 3 || len == MP_NOPTS_VALUE))
+                return;
+            char sym[10];
+            get_current_osd_sym(mpctx, sym, sizeof(sym));
+            saddf(buffer, "%s ", sym);
+            sadd_hhmmssff(buffer, pos, fractions);
             if (level == 3) {
                 saddf(buffer, " / ");
-                sadd_hhmmssff(buffer, get_time_length(mpctx), fractions);
+                sadd_hhmmssff(buffer, len, fractions);
                 sadd_percentage(buffer, get_current_pos_ratio(mpctx, false));
             }
         }
@@ -476,9 +483,9 @@ static void add_seek_osd_messages(struct MPContext *mpctx)
         set_osd_bar_chapters(mpctx, OSD_BAR_SEEK);
     }
     if (mpctx->add_osd_seek_info & OSD_SEEK_INFO_TEXT) {
-        // Never in term-osd mode
+        // Never in term-osd mode, and skip when no demuxer is open yet
         bool video_osd = mpctx->video_out && mpctx->opts->video_osd;
-        if (video_osd && mpctx->opts->term_osd != 1) {
+        if (mpctx->demuxer && video_osd && mpctx->opts->term_osd != 1) {
             if (set_osd_msg(mpctx, 1, mpctx->opts->osd_duration, ""))
                 mpctx->osd_show_pos = true;
         }

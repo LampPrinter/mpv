@@ -88,6 +88,7 @@ void uninit_sub(struct MPContext *mpctx, struct track *track)
 
 void uninit_sub_all(struct MPContext *mpctx)
 {
+    osd_set_subs_frozen(mpctx->osd, false);
     for (int n = 0; n < mpctx->num_tracks; n++)
         uninit_sub(mpctx, mpctx->tracks[n]);
 }
