@@ -22,6 +22,8 @@ import UniformTypeIdentifiers
 
 class Dialog: NSObject, NSWindowDelegate, NSOpenSavePanelDelegate {
     var option: OptionHelper?
+    private var cachedOpenPanel: NSOpenPanel?
+    private var defaultOpenTitle: String = ""
 
     init(_ option: OptionHelper? = nil) {
         self.option = option
@@ -43,8 +45,18 @@ class Dialog: NSObject, NSWindowDelegate, NSOpenSavePanelDelegate {
 
     func open(title: String? = nil, path: URL? = nil, files: Bool = true,
               directories: Bool = true, multiple: Bool = true, types: [String] = []) -> [String]? {
-        let panel = NSOpenPanel()
-        panel.title = title ?? panel.title
+        // Reuse one NSOpenPanel instance to avoid macOS 27.x's ~4.2s
+        // _initBridgeAndStuff XPC stall on repeated panel allocations.
+        let panel: NSOpenPanel
+        if let existing = cachedOpenPanel {
+            panel = existing
+        } else {
+            let created = NSOpenPanel()
+            defaultOpenTitle = created.title
+            cachedOpenPanel = created
+            panel = created
+        }
+        panel.title = title ?? defaultOpenTitle
         panel.directoryURL = path
         panel.canChooseFiles = files
         panel.canChooseDirectories = directories

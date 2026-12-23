@@ -35,6 +35,7 @@ class PreciseTimer {
     let condition = NSCondition()
     var events: [Timing] = []
     var isRunning: Bool = true
+    var isTerminated: Bool = false
     var isHighPrecision: Bool = false
 
     var thread: pthread_t!
@@ -55,8 +56,17 @@ class PreciseTimer {
         return attr
     }()
 
+    private static let installSigAlrmOnce: Void = {
+        var action = sigaction()
+        action.__sigaction_u.__sa_handler = { (_: Int32) in }
+        sigemptyset(&action.sa_mask)
+        action.sa_flags = 0
+        sigaction(SIGALRM, &action, nil)
+    }()
+
     init?(common com: Common) {
         common = com
+        _ = PreciseTimer.installSigAlrmOnce
 
         pthread_create(&thread, &threadAttr, entryC, TypeHelper.bridge(obj: self))
         if thread == nil {
@@ -90,15 +100,43 @@ class PreciseTimer {
 
     func terminate() {
         condition.lock()
+        if isTerminated {
+            condition.unlock()
+            return
+        }
+        isTerminated = true
         isRunning = false
+        events.removeAll()
         condition.signal()
         condition.unlock()
         pthread_kill(thread, SIGALRM)
         pthread_join(thread, nil)
     }
 
+    func clearEvents() {
+        condition.lock()
+        let hadEvents = !events.isEmpty
+        events.removeAll()
+        if hadEvents && isRunning && !isTerminated {
+            condition.signal()
+            pthread_kill(thread, SIGALRM)
+        }
+        condition.unlock()
+    }
+
     func scheduleAt(time: UInt64, closure: @escaping () -> Void) {
         condition.lock()
+        guard isRunning && !isTerminated else {
+            condition.unlock()
+            return
+        }
+        if events.count > 16 {
+            let now = mach_absolute_time()
+            events.removeAll(where: { $0.time <= now })
+            if events.count > 16 {
+                events.removeFirst(events.count - 16)
+            }
+        }
         let firstEventTime = events.first?.time ?? 0
         let lastEventTime = events.last?.time ?? 0
         events.append(Timing(time: time, closure: closure))
@@ -108,14 +146,11 @@ class PreciseTimer {
         }
 
         condition.signal()
-        condition.unlock()
-
         if firstEventTime > time {
             pthread_kill(thread, SIGALRM)
         }
+        condition.unlock()
     }
-
-    let threadSignal: @convention(c) (Int32) -> Void = { (_ sig: Int32) in }
 
     let entryC: @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer? = { (ptr: UnsafeMutableRawPointer) in
         let ptimer: PreciseTimer = TypeHelper.bridge(ptr: ptr)
@@ -124,17 +159,19 @@ class PreciseTimer {
     }
 
     func entry() {
-        signal(SIGALRM, threadSignal)
-
-        while isRunning {
+        while true {
             condition.lock()
             while events.count == 0 && isRunning {
                 condition.wait()
             }
 
-            if !isRunning { break }
+            if !isRunning {
+                condition.unlock()
+                break
+            }
 
             guard let event = events.first else {
+                condition.unlock()
                 continue
             }
             condition.unlock()
@@ -142,11 +179,13 @@ class PreciseTimer {
             mach_wait_until(event.time)
 
             condition.lock()
+            var closure: (() -> Void)?
             if events.first?.time == event.time && isRunning {
-                event.closure()
+                closure = event.closure
                 events.removeFirst()
             }
             condition.unlock()
+            closure?()
         }
     }
 }

@@ -81,7 +81,7 @@ extension Menu {
 
 class Menu: NSObject {
     let input: InputHelper
-    let option: OptionHelper?
+    var option: OptionHelper?
     var shortcutsEnabled: Bool { return option?.mac.macos_menu_shortcuts ?? true }
     var dynamicMenuItems: [Type: [MenuItem]] = [:]
 
@@ -145,6 +145,9 @@ class Menu: NSObject {
 
     @objc func command(_ menuItem: MenuItem) {
         guard let menuConfig = menuItem.config else { return }
+        if menuConfig.command == "quit" || menuConfig.command == "quit-watch-later" {
+            AppHub.shared.prepareForQuit()
+        }
         input.command(menuConfig.command)
     }
 

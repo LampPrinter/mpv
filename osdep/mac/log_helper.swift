@@ -19,7 +19,8 @@ import Cocoa
 import os
 
 class LogHelper {
-    var log: OpaquePointer?
+    private let lock = NSLock()
+    private var log: OpaquePointer?
 #if HAVE_MACOS_11_FEATURES
     @available(macOS 11.0, *)
     var logger: Logger? {
@@ -36,6 +37,20 @@ class LogHelper {
 
     init(_ log: OpaquePointer? = nil) {
         self.log = log
+    }
+
+    func setLog(_ newLog: OpaquePointer?) {
+        lock.lock()
+        let old = self.log
+        self.log = newLog
+        lock.unlock()
+        if let old = old {
+            ta_free(UnsafeMutablePointer(old))
+        }
+    }
+
+    func detach() {
+        setLog(nil)
     }
 
     func verbose(_ message: String) {
@@ -55,22 +70,23 @@ class LogHelper {
     }
 
     func send(message: String, type: Int) {
-        guard let log = log else {
+        lock.lock()
+        if let log = log {
+            let args: [CVarArg] = [(message as NSString).utf8String ?? "NO MESSAGE"]
+            mp_msg_va(log, Int32(type), "%s\n", getVaList(args))
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
 #if HAVE_MACOS_11_FEATURES
         if #available(macOS 11.0, *) {
             logger?.log(level: loggerMapping[type] ?? .default, "\(message, privacy: .public)")
         }
 #endif
-            return
-        }
-
-        let args: [CVarArg] = [(message as NSString).utf8String ?? "NO MESSAGE"]
-        mp_msg_va(log, Int32(type), "%s\n", getVaList(args))
     }
 
     deinit {
-        // only a manual dereferencing will trigger this, cleanup properly in that case
-        ta_free(UnsafeMutablePointer(log))
-        log = nil
+        detach()
     }
 }

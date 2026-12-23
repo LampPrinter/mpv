@@ -49,6 +49,10 @@ class Application: NSApplication, NSApplicationDelegate {
         appHub.open(urls: urls)
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        return appHub.handleReopen(hasVisibleWindows: flag)
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // register quit and exit events
         eventManager.setEventHandler(
@@ -69,11 +73,11 @@ class Application: NSApplication, NSApplicationDelegate {
 
     // quit from App icon, external quit from NSWorkspace
     @objc func handleQuit(event: NSAppleEventDescriptor?, replyEvent: NSAppleEventDescriptor?) {
-        // send quit to core, terminates mpv_main called in playbackThread,
-        if !appHub.input.command("quit") {
-            appHub.log.warning("Could not properly shut down mpv")
-            exit(1)
-        }
+        appHub.prepareForQuit()
+        // Send quit to core, which terminates mpv_main on playbackThread.
+        // If input is already nil, mpv is already tearing down and playbackThread
+        // will call exit(exitCode); do not log into a torn-down logger or race exit().
+        _ = appHub.input.command("quit")
     }
 
     func setupBundle() {

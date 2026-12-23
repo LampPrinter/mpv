@@ -69,6 +69,8 @@ class EventHelper {
     unowned let appHub: AppHub
     var mpv: OpaquePointer?
     var events: [String: [Int: EventSubscriber]] = [:]
+    var commandReplies: [UInt64: (Int32, UnsafePointer<mpv_node>?) -> Void] = [:]
+    var nextReplyId: UInt64 = 1
 
     init?(_ appHub: AppHub, _ mpv: OpaquePointer) {
         if !appHub.isApplication {
@@ -109,10 +111,55 @@ class EventHelper {
         }
     }
 
+    func commandAsync(_ args: [String], completion: @escaping (Int32, UnsafePointer<mpv_node>?) -> Void) {
+        guard let mpv = mpv, !args.isEmpty else {
+            completion(MPV_ERROR_UNINITIALIZED.rawValue, nil)
+            return
+        }
+        let replyId = nextReplyId
+        nextReplyId &+= 1
+        if nextReplyId == 0 { nextReplyId = 1 }
+        commandReplies[replyId] = completion
+
+        let cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        defer {
+            for ptr in cStrings { free(ptr) }
+        }
+        var nodes: [mpv_node] = cStrings.map { ptr in
+            var n = mpv_node()
+            n.format = MPV_FORMAT_STRING
+            n.u.string = ptr
+            return n
+        }
+        let status: Int32 = nodes.withUnsafeMutableBufferPointer { buf in
+            var list = mpv_node_list(num: Int32(buf.count), values: buf.baseAddress, keys: nil)
+            return withUnsafeMutablePointer(to: &list) { listPtr in
+                var cmd = mpv_node()
+                cmd.format = MPV_FORMAT_NODE_ARRAY
+                cmd.u.list = listPtr
+                return mpv_command_node_async(mpv, replyId, &cmd)
+            }
+        }
+        if status < 0 {
+            commandReplies.removeValue(forKey: replyId)
+            completion(status, nil)
+        }
+    }
+
     func handle(event: UnsafeMutablePointer<mpv_event>) {
         switch event.pointee.event_id {
         case MPV_EVENT_PROPERTY_CHANGE:
             handle(property: event)
+        case MPV_EVENT_COMMAND_REPLY:
+            if let completion = commandReplies.removeValue(forKey: event.pointee.reply_userdata) {
+                if event.pointee.error >= 0, let rawData = event.pointee.data {
+                    let cmdPtr = UnsafePointer<mpv_event_command>(OpaquePointer(rawData))
+                    var resultCopy = cmdPtr.pointee.result
+                    withUnsafePointer(to: &resultCopy) { completion(event.pointee.error, $0) }
+                } else {
+                    completion(event.pointee.error, nil)
+                }
+            }
         default:
             for (_, subscriber) in events[String(describing: event.pointee.event_id)] ?? [:] {
                 subscriber.handle(event: .init(name: String(describing: event.pointee.event_id)))
@@ -120,6 +167,13 @@ class EventHelper {
         }
 
         if event.pointee.event_id == MPV_EVENT_SHUTDOWN {
+            commandReplies.removeAll()
+            events.removeAll()
+            appHub.detachOptionsOnMain()
+            appHub.input.option = nil
+            appHub.menu?.option = nil
+            appHub.menu?.dialog.option = nil
+            appHub.mpv = nil
             mpv_destroy(mpv)
             mpv = nil
         }

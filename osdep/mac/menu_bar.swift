@@ -24,7 +24,7 @@ class MenuBar: Menu, EventSubscriber {
     let servicesMenu = NSMenu(title: "Services")
     var menuConfigs: [Config] = []
     let dialog: Dialog
-    let appIcon: NSImage
+    var appIcon: NSImage
     var path: String?
     var currentDir: URL? {
         guard let path = path, !path.isUrl() else { return nil }
@@ -43,7 +43,7 @@ class MenuBar: Menu, EventSubscriber {
         super.init(input: appHub.input, option: appHub.option)
 
         let appMenuConfigs = [
-            Config(name: "About mpv", action: #selector(about), target: self),
+            Config(name: "About MPV", action: #selector(about), target: self),
             Config(type: .separator),
             Config(
                 name: "Settings…",
@@ -61,12 +61,12 @@ class MenuBar: Menu, EventSubscriber {
             Config(type: .separator),
             Config(name: "Services", type: .menuServices),
             Config(type: .separator),
-            Config(name: "Hide mpv", key: "h", action: #selector(NSApp.hide(_:))),
+            Config(name: "Hide MPV", key: "h", action: #selector(NSApp.hide(_:))),
             Config(name: "Hide Others", key: "h", modifiers: [.command, .option], action: #selector(NSApp.hideOtherApplications(_:))),
             Config(name: "Show All", action: #selector(NSApp.unhideAllApplications(_:))),
             Config(type: .separator),
             Config(name: "Quit and Remember Position", action: #selector(command(_:)), target: self, command: "quit-watch-later"),
-            Config(name: "Quit mpv", key: "q", action: #selector(command(_:)), target: self, command: "quit")
+            Config(name: "Quit MPV", key: "q", action: #selector(command(_:)), target: self, command: "quit")
         ]
 
         let fileMenuConfigs = [
@@ -223,7 +223,7 @@ class MenuBar: Menu, EventSubscriber {
 
     @objc func about() {
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "mpv",
+            .applicationName: "MPV",
             .applicationIcon: appIcon,
             .applicationVersion: String(cString: swift_mpv_version),
             .init(rawValue: "Copyright"): String(cString: swift_mpv_copyright)

@@ -53,6 +53,10 @@ class OptionHelper {
         return m_config_cache_get_next_changed(voCachePtr, &property)
     }
 
+    func updateVoOptions() {
+        m_config_cache_update(voCachePtr)
+    }
+
     func setOption(fullscreen: Bool) {
         voPtr.pointee.fullscreen = fullscreen
         _ = withUnsafeMutableBytes(of: &voPtr.pointee.fullscreen) { (ptr: UnsafeMutableRawBufferPointer) in

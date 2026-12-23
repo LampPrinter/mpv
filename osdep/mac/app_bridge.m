@@ -59,6 +59,10 @@ const struct m_sub_options macos_conf = {
         {"macos-force-dedicated-gpu", OPT_BOOL(macos_force_dedicated_gpu)},
         {"macos-app-activation-policy", OPT_CHOICE(macos_app_activation_policy,
             {"regular", 0}, {"accessory", 1}, {"prohibited", 2})},
+        {"macos-app-icon", OPT_CHOICE(macos_app_icon,
+            {"platinum", MAC_ICON_PLATINUM},
+            {"oled", MAC_ICON_OLED},
+            {"dichroic", MAC_ICON_DICHROIC})},
         {"macos-geometry-calculation", OPT_CHOICE(macos_geometry_calculation,
             {"visible", FRAME_VISIBLE}, {"whole", FRAME_WHOLE})},
         {"macos-render-timer", OPT_CHOICE(macos_render_timer,
@@ -94,6 +98,7 @@ const struct m_sub_options macos_conf = {
     .defaults = &(const struct macos_opts){
         .macos_title_bar_color = {0, 0, 0, 0},
         .macos_fs_animation_duration = -1,
+        .macos_app_icon = MAC_ICON_PLATINUM,
         .macos_render_timer = RENDER_TIMER_CALLBACK,
         .macos_menu_shortcuts = true,
         .macos_bundle_path = (char *[]){
@@ -160,6 +165,11 @@ void cocoa_set_mpv_handle(struct mpv_handle *ctx)
 void cocoa_init_cocoa_cb(void)
 {
     [[AppHub shared] initCocoaCb];
+}
+
+void cocoa_prepare_quit(void)
+{
+    [[AppHub shared] prepareForQuit];
 }
 
 int cocoa_main(int argc, char *argv[])

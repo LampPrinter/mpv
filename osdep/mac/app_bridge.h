@@ -87,6 +87,12 @@ enum {
     MAC_RENDERER_GPU_NEXT,
 };
 
+enum {
+    MAC_ICON_PLATINUM = 0,
+    MAC_ICON_OLED,
+    MAC_ICON_DICHROIC,
+};
+
 struct macos_opts {
     int macos_title_bar_appearance;
     int macos_title_bar_material;
@@ -94,6 +100,7 @@ struct macos_opts {
     int macos_fs_animation_duration;
     bool macos_force_dedicated_gpu;
     int macos_app_activation_policy;
+    int macos_app_icon;
     int macos_geometry_calculation;
     int macos_render_timer;
     bool macos_menu_shortcuts;
@@ -109,6 +116,7 @@ void cocoa_uninit_media_keys(void);
 void cocoa_set_input_context(struct input_ctx *input_context);
 void cocoa_set_mpv_handle(struct mpv_handle *ctx);
 void cocoa_init_cocoa_cb(void);
+void cocoa_prepare_quit(void);
 // multithreaded wrapper for mpv_main
 int cocoa_main(int argc, char *argv[]);
 
