@@ -34,6 +34,8 @@ class Common: NSObject {
     let eventsLock = NSLock()
     var vo: UnsafeMutablePointer<vo>?
     var events: Int = 0
+    var pendingGeometryOnLoad: Bool = false
+    var aspectTransitionTargetPx: (Int32, Int32) = (0, 0)
 
     var lightSensor: io_connect_t = 0
     var lastLmu: Double = 0
@@ -44,9 +46,179 @@ class Common: NSObject {
     var appNotificationObservers: [NSObjectProtocol] = []
 
     var cursorVisibilityWanted: Bool = true
+    var cursorHiddenBySelf: Bool = false
+    var cursorWatchdogTimer: Timer?
     var needsInitialDraw: Bool = true
 
-    var title: String = "mpv" {
+    // window size requested via VOCTRL_SET_UNFS_WINDOW_SIZE that wasn't applied on the main thread
+    // yet. returned by VOCTRL_GET_UNFS_WINDOW_SIZE, so relative changes (eg 'add
+    // current-window-scale' of the pinch gesture) in quick succession don't build on a stale size
+    // and get lost. this happens when the core and VO are busy during playback.
+    let pendingUnfsSizeLock = NSLock()
+    var pendingUnfsSize: (Int32, Int32)?
+
+    let geometryLock = NSLock()
+    var cachedFramePixelSize: CGSize = .zero
+    var cachedUnfsPointSize: NSSize = NSSize(width: 1280, height: 720)
+    var cachedUnfsPixelSize: NSSize = NSSize(width: 1280, height: 720)
+    var cachedBackingScale: CGFloat = 2.0
+    var cachedDisplayPixelSize: CGSize = .zero
+    var cachedDisplayName: String = "Unknown"
+    var cachedDisplayID: CGDirectDisplayID = 0
+    var cachedFocused: Bool = false
+    var cachedWindowID: Int64 = 0
+    var cachedAmbientLux: Double? = nil
+    var videoDisplayPixelSize: NSSize = .zero
+    var isForceWindow: Bool = false
+    var nominalDisplayFps: Double = 120.0
+
+    func clearPendingUnfsSize() {
+        pendingUnfsSizeLock.withLock { pendingUnfsSize = nil }
+    }
+
+    @discardableResult
+    func updateVideoDisplaySize(_ vo: UnsafeMutablePointer<vo>) -> (wasForceWindow: Bool, isForceWindow: Bool) {
+        var vidW: Int32 = 0
+        var vidH: Int32 = 0
+        var newForceWindow = false
+        pthread_mutex_lock(&vo.pointee.params_mutex)
+        if let paramsPtr = vo.pointee.params {
+            newForceWindow = paramsPtr.pointee.force_window
+            if !newForceWindow {
+                mp_image_params_get_dsize(paramsPtr, &vidW, &vidH)
+                if paramsPtr.pointee.rotate % 180 == 90,
+                   let drv = vo.pointee.driver,
+                   (drv.pointee.caps & Int32(VO_CAP_ROTATE90)) != 0
+                {
+                    swap(&vidW, &vidH)
+                }
+            }
+        }
+        pthread_mutex_unlock(&vo.pointee.params_mutex)
+
+        if newForceWindow {
+            let prev = geometryLock.withLock { () -> Bool in
+                let old = isForceWindow
+                isForceWindow = true
+                videoDisplayPixelSize = .zero
+                return old
+            }
+            return (prev, true)
+        }
+
+        if vidW < 1 || vidH < 1 {
+            vidW = vo.pointee.dwidth
+            vidH = vo.pointee.dheight
+        }
+        guard vidW > 0, vidH > 0 else {
+            let prev = geometryLock.withLock { () -> Bool in
+                let old = isForceWindow
+                isForceWindow = false
+                return old
+            }
+            return (prev, false)
+        }
+
+        var w = Double(vidW)
+        var h = Double(vidH)
+        let mpar = Double(vo.pointee.monitor_par)
+        if mpar > 0 {
+            if mpar < 1 {
+                h = min(max(h / mpar, 1), 16000)
+            } else {
+                w = min(max(w * mpar, 1), 16000)
+            }
+        }
+        let prev = geometryLock.withLock { () -> Bool in
+            let old = isForceWindow
+            isForceWindow = false
+            videoDisplayPixelSize = NSSize(width: w, height: h)
+            return old
+        }
+        return (prev, false)
+    }
+
+    func updateCachedWindowGeometry() {
+        guard Thread.isMainThread else { return }
+        let screen = window?.screen ?? window?.currentScreen ??
+                     getTargetScreen(forFullscreen: false) ?? NSScreen.main
+        let scale = max(window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 1.0, 1.0)
+        let displayPx = screen.map { $0.convertRectToBacking($0.frame).size } ?? .zero
+        let displayName = screen?.uniqueName ?? "Unknown"
+        let displayID = screen?.displayID ?? 0
+        let active = NSApp.isActive
+        var screenMaxFps: Double = 0
+        if #available(macOS 12.0, *), let maxFps = screen?.maximumFramesPerSecond, maxFps > 0 {
+            screenMaxFps = Double(maxFps)
+        }
+        if let window = self.window {
+            let framePx = window.convertToBacking(window.frame).size
+            let unfsPt = window.unfsContentFrame.size
+            let unfsPx = window.convertToBacking(window.unfsContentFrame).size
+            let wid = unsafeBitCast(window, to: Int64.self)
+            geometryLock.withLock {
+                cachedFramePixelSize = framePx
+                cachedUnfsPointSize = unfsPt
+                cachedUnfsPixelSize = unfsPx
+                cachedBackingScale = scale
+                cachedDisplayPixelSize = displayPx
+                cachedDisplayName = displayName
+                cachedDisplayID = displayID
+                cachedFocused = active
+                cachedWindowID = wid
+                if screenMaxFps > 0 {
+                    nominalDisplayFps = screenMaxFps
+                }
+            }
+        } else {
+            geometryLock.withLock {
+                cachedBackingScale = scale
+                cachedDisplayPixelSize = displayPx
+                cachedDisplayName = displayName
+                cachedDisplayID = displayID
+                cachedFocused = active
+                cachedWindowID = 0
+                if screenMaxFps > 0 {
+                    nominalDisplayFps = screenMaxFps
+                }
+            }
+        }
+    }
+
+    func refreshNominalDisplayFps() {
+        var fps: Double = 0
+        if #available(macOS 12.0, *), Thread.isMainThread,
+           let sFps = window?.screen?.maximumFramesPerSecond, sFps > 0
+        {
+            fps = Double(sFps)
+        } else if let link = self.link {
+            let nominalData = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link)
+            if (nominalData.flags & Int32(CVTimeFlags.isIndefinite.rawValue)) < 1 && nominalData.timeValue > 0 {
+                fps = Double(nominalData.timeScale) / Double(nominalData.timeValue)
+            }
+        }
+        if fps > 0 {
+            geometryLock.withLock { nominalDisplayFps = fps }
+        }
+    }
+
+    func videoDisplaySizePoints(fallback: NSSize) -> NSSize {
+        let (vidPx, scale) = geometryLock.withLock { (videoDisplayPixelSize, cachedBackingScale) }
+        guard vidPx.width > 0, vidPx.height > 0 else { return fallback }
+        let divisor: CGFloat = Bool(option.vo.hidpi_window_scale) ? 1.0 : max(scale, 1.0)
+        return NSSize(width: vidPx.width / divisor, height: vidPx.height / divisor)
+    }
+
+    let edrLock = NSLock()
+    var cachedMaxEDR: Float = 1.0
+    var lastNotifiedMaxEDR: Float = 1.0
+    var cachedMaxPotentialEDR: Float = 1.0
+    var cachedMaxRefEDR: Float = 0.0
+    var cachedCanRepresentP3: Bool = true
+    var edrDebounceWorkItem: DispatchWorkItem?
+    var isQuitting: Bool = false
+
+    var title: String = "MPV" {
         didSet { if let window = window { window.title = title } }
     }
 
@@ -60,6 +232,7 @@ class Common: NSObject {
         initLightSensor()
         addDisplayReconfigureObserver()
         addAppNotifications()
+        updateCachedWindowGeometry()
         option.setMacOptionCallback(macOptsWakeupCallback, context: self)
     }
 
@@ -110,7 +283,11 @@ class Common: NSObject {
         view.layer?.contentsScale = window.backingScaleFactor
 
         if !minimized {
-            window.orderFront(nil)
+            if option.vo.focus_on >= 1 {
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                window.orderFront(nil)
+            }
         }
 
         NSApp.activate(ignoringOtherApps: option.vo.focus_on >= 1)
@@ -119,6 +296,8 @@ class Common: NSObject {
         if option.vo.focus_on == 0 {
             previousActiveApp?.activate()
         }
+        updateCachedWindowGeometry()
+        _ = updateEDRState()
     }
 
     func initView(_ vo: UnsafeMutablePointer<vo>, _ layer: CALayer) {
@@ -144,8 +323,29 @@ class Common: NSObject {
         }
     }
 
+    func prepareForQuit() {
+        if isQuitting { return }
+        isQuitting = true
+        stopCursorWatchdog()
+        cancelEDRDebounce()
+        setCursorVisibility(true)
+        enableDisplaySleep()
+        if let win = window {
+            if win.isAnimating {
+                win.endAnimation()
+            }
+            if !win.styleMask.contains(.fullScreen) {
+                NSApp.presentationOptions = []
+                win.orderOut(nil)
+            }
+        }
+    }
+
     func uninitCommon() {
         eventsLock.withLock { self.vo = nil }
+        geometryLock.withLock { cachedWindowID = 0 }
+        stopCursorWatchdog()
+        cancelEDRDebounce()
         setCursorVisibility(true)
         stopDisplaylink()
         uninitLightSensor()
@@ -180,6 +380,7 @@ class Common: NSObject {
             return self.displayLinkCallback(link, now, out, inFlags, outFlags)
         }
         CVDisplayLinkStart(link)
+        refreshNominalDisplayFps()
     }
 
     func stopDisplaylink() {
@@ -195,6 +396,7 @@ class Common: NSObject {
         }
 
         CVDisplayLinkSetCurrentCGDisplay(link, screen.displayID)
+        refreshNominalDisplayFps()
         queue.asyncAfter(deadline: DispatchTime.now() + 0.1) {
             self.flagEvents(VO_EVENT_WIN_STATE)
         }
@@ -267,9 +469,12 @@ class Common: NSObject {
 
         var kr = IOConnectCallMethod(com.lightSensor, 0, nil, 0, nil, 0, &values, &outputs, nil, nil)
         if kr == KERN_SUCCESS {
-            var mean: Double = (Double(values[0]) + Double(values[1])) / 2
-            if com.lastLmu != mean {
-                com.lastLmu = mean
+            let mean: Double = (Double(values[0]) + Double(values[1])) / 2
+            let lux = com.lmuToLux(mean)
+            let changed = com.lastLmu != mean
+            com.lastLmu = mean
+            com.geometryLock.withLock { com.cachedAmbientLux = lux }
+            if changed {
                 com.lightSensorUpdate()
             }
         }
@@ -305,6 +510,7 @@ class Common: NSObject {
     }
 
     func uninitLightSensor() {
+        geometryLock.withLock { cachedAmbientLux = nil }
         if lightSensorIOPort != nil {
             IONotificationPortDestroy(lightSensorIOPort)
             IOObjectRelease(lightSensor)
@@ -314,11 +520,16 @@ class Common: NSObject {
     var reconfigureCallback: CGDisplayReconfigurationCallBack = { (display, flags, userInfo) in
         if flags.contains(.setModeFlag) {
             let com = unsafeBitCast(userInfo, to: Common.self)
-            let displayID = com.window?.screen?.displayID ?? display
+            let cachedID = com.geometryLock.withLock { com.cachedDisplayID }
+            let displayID = cachedID != 0 ? cachedID : display
 
             if displayID == display {
                 com.log.verbose("Detected display mode change, updating screen refresh rate")
-                com.flagEvents(VO_EVENT_WIN_STATE)
+                DispatchQueue.main.async { [weak com] in
+                    guard let com = com, !com.isQuitting else { return }
+                    com.updateCachedWindowGeometry()
+                    com.flagEvents(VO_EVENT_WIN_STATE)
+                }
             }
         }
     }
@@ -344,6 +555,112 @@ class Common: NSObject {
             queue: .main,
             using: { [weak self] (_) in self?.appDidResignActive() }
         ))
+        appNotificationObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main,
+            using: { [weak self] (_) in
+                self?.handleScreenParametersChanged()
+            }
+        ))
+        appNotificationObservers.append(NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main,
+            using: { [weak self] (_) in
+                guard let self = self, !self.isQuitting, NSApp.isActive else { return }
+                self.updateCursorVisibility()
+            }
+        ))
+    }
+
+    func cancelEDRDebounce() {
+        let pending = edrLock.withLock { () -> DispatchWorkItem? in
+            let item = edrDebounceWorkItem
+            edrDebounceWorkItem = nil
+            return item
+        }
+        pending?.cancel()
+    }
+
+    func handleScreenParametersChanged() {
+        if isQuitting { return }
+        updateCachedWindowGeometry()
+        refreshNominalDisplayFps()
+        let screen = window?.screen ?? getTargetScreen(forFullscreen: false) ?? NSScreen.main
+        let maxEDR = Float(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let maxPotEDR = Float(screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let maxRefEDR = Float(screen?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 0.0)
+        let canP3 = screen?.canRepresent(.p3) ?? true
+        let capsChanged: Bool = edrLock.withLock {
+            let changed = abs(cachedMaxPotentialEDR - maxPotEDR) > 0.01 ||
+                          abs(cachedMaxRefEDR - maxRefEDR) > 0.01 ||
+                          cachedCanRepresentP3 != canP3
+            cachedMaxEDR = maxEDR
+            cachedMaxPotentialEDR = maxPotEDR
+            cachedMaxRefEDR = maxRefEDR
+            cachedCanRepresentP3 = canP3
+            if changed {
+                lastNotifiedMaxEDR = maxEDR
+            }
+            return changed
+        }
+        if capsChanged {
+            cancelEDRDebounce()
+            log.verbose("EDR state updated: current=\(maxEDR) potential=\(maxPotEDR) ref=\(maxRefEDR)")
+            flagEvents(VO_EVENT_WIN_STATE | VO_EVENT_EXPOSE)
+            return
+        }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isQuitting else { return }
+            self.edrLock.withLock {
+                self.edrDebounceWorkItem = nil
+            }
+            let ev = self.updateEDRState()
+            if ev != 0 {
+                self.flagEvents(ev)
+            }
+        }
+        let prev = edrLock.withLock { () -> DispatchWorkItem? in
+            let old = edrDebounceWorkItem
+            edrDebounceWorkItem = item
+            return old
+        }
+        prev?.cancel()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
+    }
+
+    func updateEDRState() -> Int {
+        if isQuitting { return 0 }
+        let screen = window?.screen ?? getTargetScreen(forFullscreen: false) ?? NSScreen.main
+        let maxEDR = Float(screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let maxPotEDR = Float(screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
+        let maxRefEDR = Float(screen?.maximumReferenceExtendedDynamicRangeColorComponentValue ?? 0.0)
+        let canP3 = screen?.canRepresent(.p3) ?? true
+        let ev: Int = edrLock.withLock {
+            let capsChanged = abs(cachedMaxPotentialEDR - maxPotEDR) > 0.01 ||
+                              abs(cachedMaxRefEDR - maxRefEDR) > 0.01 ||
+                              cachedCanRepresentP3 != canP3
+            let headroomChanged = abs(lastNotifiedMaxEDR - maxEDR) > 0.15
+            cachedMaxEDR = maxEDR
+            cachedMaxPotentialEDR = maxPotEDR
+            cachedMaxRefEDR = maxRefEDR
+            cachedCanRepresentP3 = canP3
+            if capsChanged || headroomChanged {
+                lastNotifiedMaxEDR = maxEDR
+            }
+            if capsChanged {
+                return VO_EVENT_WIN_STATE | VO_EVENT_EXPOSE
+            } else if headroomChanged {
+                return VO_EVENT_EXPOSE
+            }
+            return 0
+        }
+        if ev != 0 {
+            log.verbose("EDR state updated: current=\(maxEDR) potential=\(maxPotEDR) ref=\(maxRefEDR)")
+        }
+        return ev
     }
 
     func removeAppNotifications() {
@@ -352,17 +669,53 @@ class Common: NSObject {
     }
 
     func appDidBecomeActive() {
+        geometryLock.withLock { cachedFocused = true }
         flagEvents(VO_EVENT_FOCUS)
+        view?.syncMousePositionSilent()
+        updateCursorVisibility()
     }
 
     func appDidResignActive() {
+        input?.cancelScrollPhase()
+        geometryLock.withLock { cachedFocused = false }
         flagEvents(VO_EVENT_FOCUS)
+        stopCursorWatchdog()
+        setCursorVisibility(true)
     }
 
     func setAppIcon() {
-        if !AppHub.shared.isBundle {
-            NSApp.applicationIconImage = AppHub.shared.getIcon()
+        AppHub.shared.applyAppIcon(option.mac.macos_app_icon, force: true)
+    }
+
+    func stopCursorWatchdog() {
+        cursorWatchdogTimer?.invalidate()
+        cursorWatchdogTimer = nil
+    }
+
+    private func updateCursorWatchdog() {
+        if isQuitting || cursorVisibilityWanted || !NSApp.isActive {
+            stopCursorWatchdog()
+            return
         }
+        guard cursorWatchdogTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if self.isQuitting || self.cursorVisibilityWanted || !NSApp.isActive {
+                self.stopCursorWatchdog()
+                return
+            }
+            guard let view = self.view else { return }
+            if CACurrentMediaTime() - view.lastMouseActivityTime < 0.65 {
+                return
+            }
+            if view.canHideCursor() {
+                NSCursor.setHiddenUntilMouseMoves(true)
+                self.cursorHiddenBySelf = true
+            }
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        cursorWatchdogTimer = timer
     }
 
     func updateCursorVisibility() {
@@ -370,7 +723,15 @@ class Common: NSObject {
     }
 
     func setCursorVisibility(_ visible: Bool) {
-        NSCursor.setHiddenUntilMouseMoves(!visible && (view?.canHideCursor() ?? false))
+        let shouldHide = !isQuitting && !visible && (view?.canHideCursor() ?? false)
+        if shouldHide {
+            NSCursor.setHiddenUntilMouseMoves(true)
+            cursorHiddenBySelf = true
+        } else if cursorHiddenBySelf {
+            NSCursor.setHiddenUntilMouseMoves(false)
+            cursorHiddenBySelf = false
+        }
+        updateCursorWatchdog()
     }
 
     func updateICCProfile() {
@@ -411,7 +772,8 @@ class Common: NSObject {
     }
 
     func getWindowGeometry(forScreen screen: NSScreen,
-                           videoOut vo: UnsafeMutablePointer<vo>) -> (NSRect, Bool) {
+                           videoOut vo: UnsafeMutablePointer<vo>,
+                           applyToVO: Bool = true) -> (NSRect, Bool) {
         let r = screen.convertRectToBacking(screen.frame)
         let targetFrame = option.mac.macos_geometry_calculation == FRAME_VISIBLE
             ? screen.visibleFrame : screen.frame
@@ -430,7 +792,11 @@ class Common: NSObject {
 
         var geo: vo_win_geometry = vo_win_geometry()
         vo_calc_window_geometry(vo, vo.pointee.opts, &screenRC, &screenRC, Double(screen.backingScaleFactor), false, &geo, nil)
-        vo_apply_window_geometry(vo, &geo)
+        if applyToVO {
+            vo_apply_window_geometry(vo, &geo)
+        } else {
+            vo.pointee.monitor_par = Float(geo.monitor_par)
+        }
 
         let height = CGFloat(geo.win.y1 - geo.win.y0)
         let width = CGFloat(geo.win.x1 - geo.win.x0)
@@ -441,15 +807,31 @@ class Common: NSObject {
         return (wr, Bool(geo.flags & Int32(VO_WIN_FORCE_POS)))
     }
 
-    func getInitProperties(_ vo: UnsafeMutablePointer<vo>) -> (NSScreen, NSRect, Bool) {
+    func getInitProperties(_ vo: UnsafeMutablePointer<vo>, applyToVO: Bool = true) -> (NSScreen, NSRect, Bool) {
         guard let targetScreen = getTargetScreen(forFullscreen: false) ?? NSScreen.main else {
             log.error("Something went wrong, no Screen was found")
             exit(1)
         }
 
-        let (wr, forcePosition) = getWindowGeometry(forScreen: targetScreen, videoOut: vo)
+        let (wr, forcePosition) = getWindowGeometry(forScreen: targetScreen, videoOut: vo, applyToVO: applyToVO)
 
         return (targetScreen, wr, forcePosition)
+    }
+
+    func markPendingGeometryOnLoad() {
+        eventsLock.withLock { pendingGeometryOnLoad = true }
+    }
+
+    func takePendingGeometryOnLoad() -> Bool {
+        return eventsLock.withLock {
+            let was = pendingGeometryOnLoad
+            pendingGeometryOnLoad = false
+            return was
+        }
+    }
+
+    func hasPendingGeometryOnLoad() -> Bool {
+        return eventsLock.withLock { pendingGeometryOnLoad }
     }
 
     // call before initApp, because on macOS +10.15 it changes the active App
@@ -488,21 +870,203 @@ class Common: NSObject {
     func windowDidChangeScreen() {}
     func windowDidChangeScreenProfile() {}
     func windowDidChangeBackingProperties() {}
+    var hasMainThreadLiveResizeDisplayLink: Bool { return false }
+    func setLiveResizeContentsGravity(_ gravity: CALayerContentsGravity) {}
+    func setWaitingForTransitionFrame(_ waiting: Bool) {}
+    func setAspectTransitionTarget(_ sizePx: NSSize, notifyResize: Bool = false) {
+        let w = sizePx.width >= 1 ? Int32(sizePx.width.rounded()) : 0
+        let h = sizePx.height >= 1 ? Int32(sizePx.height.rounded()) : 0
+        var changed = false
+        var voPtr: UnsafeMutablePointer<vo>?
+        eventsLock.withLock {
+            voPtr = self.vo
+            if aspectTransitionTargetPx.0 != w || aspectTransitionTargetPx.1 != h {
+                aspectTransitionTargetPx = (w, h)
+                changed = true
+            }
+        }
+        guard let vo = voPtr else { return }
+        if changed {
+            vo_set_aspect_transition_size(vo, w, h)
+            if notifyResize {
+                flagEvents(VO_EVENT_RESIZE | VO_EVENT_EXPOSE)
+            }
+        }
+    }
+    func setSuppressExternalOSD(_ suppress: Bool) {
+        guard let vo = eventsLock.withLock({ self.vo }) else { return }
+        vo_set_suppress_external_osd(vo, suppress)
+    }
+    func setFullscreenAnimating(_ animating: Bool) {
+        guard let vo = eventsLock.withLock({ self.vo }) else { return }
+        vo_set_fs_animating(vo, animating)
+    }
+    func hasVisibleExternalOSD() -> Bool {
+        guard let vo = eventsLock.withLock({ self.vo }) else { return false }
+        return vo_has_visible_external_osd(vo)
+    }
+    func flushCleanFrameBeforeResize(_ action: @escaping () -> Void) {
+        action()
+    }
     func windowWillStartLiveResize() {}
     func windowDidEndLiveResize() {}
     func windowDidResize() {}
     func windowDidChangeOcclusionState() {}
 
+    @objc func controlTS(_ vo: UnsafeMutablePointer<vo>,
+                         request: UInt32,
+                         data: UnsafeMutableRawPointer?,
+                         result: UnsafeMutablePointer<Int32>) -> Bool {
+        switch mp_voctrl(request) {
+        case VOCTRL_GET_WINDOW_ID:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let wid = geometryLock.withLock { cachedWindowID }
+            if wid == 0 {
+                result.pointee = VO_NOTAVAIL
+                return true
+            }
+            data.assumingMemoryBound(to: Int64.self).pointee = wid
+            result.pointee = VO_TRUE
+            return true
+        case VOCTRL_GET_HIDPI_SCALE:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let factor = geometryLock.withLock { cachedBackingScale }
+            data.assumingMemoryBound(to: CDouble.self).pointee = Double(factor)
+            result.pointee = VO_TRUE
+            return true
+        case VOCTRL_GET_AMBIENT_LUX:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            if let luxVal = geometryLock.withLock({ cachedAmbientLux }) {
+                data.assumingMemoryBound(to: CDouble.self).pointee = luxVal
+                result.pointee = VO_TRUE
+            } else {
+                result.pointee = VO_NOTIMPL
+            }
+            return true
+        case VOCTRL_GET_UNFS_WINDOW_SIZE:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let sizeData = data.assumingMemoryBound(to: Int32.self)
+            let size = UnsafeMutableBufferPointer(start: sizeData, count: 2)
+            if let pending = pendingUnfsSizeLock.withLock({ pendingUnfsSize }) {
+                size[0] = pending.0
+                size[1] = pending.1
+                result.pointee = VO_TRUE
+                return true
+            }
+            let hidpi = vo_is_hidpi_window_scale(vo)
+            let sz = geometryLock.withLock {
+                hidpi ? cachedUnfsPointSize : cachedUnfsPixelSize
+            }
+            size[0] = Int32(sz.width.rounded())
+            size[1] = Int32(sz.height.rounded())
+            result.pointee = VO_TRUE
+            return true
+        case VOCTRL_GET_DISPLAY_NAMES:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let dnames = data.assumingMemoryBound(to: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?.self)
+            var array: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?
+            var count: Int32 = 0
+            let displayName = geometryLock.withLock { cachedDisplayName }
+            app_bridge_tarray_append(nil, &array, &count, ta_xstrdup(nil, displayName))
+            app_bridge_tarray_append(nil, &array, &count, nil)
+            dnames.pointee = array
+            result.pointee = VO_TRUE
+            return true
+        case VOCTRL_GET_DISPLAY_RES:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let res = geometryLock.withLock { cachedDisplayPixelSize }
+            guard res.width >= 1 && res.height >= 1 else {
+                log.warning("No Screen available to retrieve frame")
+                result.pointee = VO_NOTAVAIL
+                return true
+            }
+            let sizeData = data.assumingMemoryBound(to: Int32.self)
+            let size = UnsafeMutableBufferPointer(start: sizeData, count: 2)
+            size[0] = Int32(res.width.rounded())
+            size[1] = Int32(res.height.rounded())
+            result.pointee = VO_TRUE
+            return true
+        case VOCTRL_GET_FOCUSED:
+            guard let data = data else {
+                result.pointee = VO_ERROR
+                return true
+            }
+            let focused = geometryLock.withLock { cachedFocused }
+            data.assumingMemoryBound(to: CBool.self).pointee = focused
+            result.pointee = VO_TRUE
+            return true
+        default:
+            return false
+        }
+    }
+
     @objc func control(_ vo: UnsafeMutablePointer<vo>,
                        events: UnsafeMutablePointer<Int32>,
                        request: UInt32,
                        data: UnsafeMutableRawPointer?) -> Int32 {
+        var tsResult: Int32 = VO_NOTIMPL
+        if controlTS(vo, request: request, data: data, result: &tsResult) {
+            return tsResult
+        }
         switch mp_voctrl(request) {
         case VOCTRL_CHECK_EVENTS:
             events.pointee |= Int32(checkEvents())
+            if hasPendingGeometryOnLoad() && !vo_is_file_loading(vo) {
+                if takePendingGeometryOnLoad() {
+                    DispatchQueue.main.sync {
+                        guard !self.isQuitting,
+                              let window = self.window else { return }
+                        let (screen, wr, forcePosition) = self.getInitProperties(vo, applyToVO: false)
+                        let inIdle = self.geometryLock.withLock { self.isForceWindow }
+                        if !inIdle && Bool(self.option.vo.keepaspect) && !window.isInFullscreen {
+                            window.setGeometryReferenceBox(wr.size)
+                            let forcedCenter: NSPoint? = forcePosition ? {
+                                let absWr = window.absolutePosition(for: wr, screen: screen)
+                                return NSPoint(x: absWr.midX, y: absWr.midY)
+                            }() : nil
+                            window.startAutoAspectTransition(
+                                fromIdle: false,
+                                suggestedSize: wr.size,
+                                forcedCenter: forcedCenter,
+                                screen: screen,
+                                waitForFirstFrame: false
+                            )
+                        } else {
+                            window.startAutoGeometryTransition(
+                                rect: wr,
+                                screen: screen,
+                                forcePosition: forcePosition,
+                                updateReferenceBox: !inIdle,
+                                leadIn: 0.0,
+                                notifyUI: !inIdle,
+                                waitForFirstFrame: false
+                            )
+                        }
+                    }
+                }
+            }
             return VO_TRUE
         case VOCTRL_VO_OPTS_CHANGED:
             var opt: UnsafeMutableRawPointer?
+            var geometryChanged = false
             while option.nextChangedOption(property: &opt) {
                 switch opt {
                 case TypeHelper.toPointer(&option.voPtr.pointee.border):
@@ -542,32 +1106,35 @@ class Common: NSObject {
                      TypeHelper.toPointer(&option.voPtr.pointee.autofit),
                      TypeHelper.toPointer(&option.voPtr.pointee.autofit_smaller),
                      TypeHelper.toPointer(&option.voPtr.pointee.autofit_larger):
-                    DispatchQueue.main.async {
-                        let (_, wr, forcePosition) = self.getInitProperties(vo)
-                        forcePosition ? self.window?.updateFrame(wr) : self.window?.updateSize(wr.size)
-                    }
+                    geometryChanged = true
                 default:
                     break
+                }
+            }
+            if geometryChanged {
+                if vo_is_file_loading(vo) {
+                    markPendingGeometryOnLoad()
+                } else {
+                    DispatchQueue.main.sync {
+                        guard !self.isQuitting,
+                              let window = self.window else { return }
+                        let (screen, wr, forcePosition) = self.getInitProperties(vo, applyToVO: false)
+                        window.startAutoGeometryTransition(
+                            rect: wr,
+                            screen: screen,
+                            forcePosition: forcePosition,
+                            updateReferenceBox: true,
+                            leadIn: 0.0,
+                            notifyUI: true,
+                            waitForFirstFrame: false
+                        )
+                    }
                 }
             }
             return VO_TRUE
         case VOCTRL_GET_DISPLAY_FPS:
             let fps = data!.assumingMemoryBound(to: CDouble.self)
             fps.pointee = currentFps()
-            return VO_TRUE
-        case VOCTRL_GET_WINDOW_ID:
-            guard let window = window else {
-                return VO_NOTAVAIL
-            }
-            let wid = data!.assumingMemoryBound(to: Int64.self)
-            wid.pointee = unsafeBitCast(window, to: Int64.self)
-            return VO_TRUE
-        case VOCTRL_GET_HIDPI_SCALE:
-            let scaleFactor = data!.assumingMemoryBound(to: CDouble.self)
-            let screen = getCurrentScreen()
-            let factor = window?.backingScaleFactor ??
-                         screen?.backingScaleFactor ?? 1.0
-            scaleFactor.pointee = Double(factor)
             return VO_TRUE
         case VOCTRL_RESTORE_SCREENSAVER:
             enableDisplaySleep()
@@ -576,10 +1143,11 @@ class Common: NSObject {
             disableDisplaySleep()
             return VO_TRUE
         case VOCTRL_SET_CURSOR_VISIBILITY:
-            let cursorVisibility = data!.assumingMemoryBound(to: CBool.self)
-            cursorVisibilityWanted = cursorVisibility.pointee
+            let visible = data!.assumingMemoryBound(to: CBool.self).pointee
             DispatchQueue.main.async {
-                self.setCursorVisibility(self.cursorVisibilityWanted)
+                guard !self.isQuitting else { return }
+                self.cursorVisibilityWanted = visible
+                self.setCursorVisibility(visible)
             }
             return VO_TRUE
         case VOCTRL_GET_ICC_PROFILE:
@@ -596,57 +1164,57 @@ class Common: NSObject {
                 icc.pointee = bstrdup(nil, bstr(start: u8Ptr, len: ptr.count))
             }
             return VO_TRUE
-        case VOCTRL_GET_AMBIENT_LUX:
-            if lightSensor != 0 {
-                let lux = data!.assumingMemoryBound(to: CDouble.self)
-                lux.pointee = lmuToLux(lastLmu)
-                return VO_TRUE
-            }
-            return VO_NOTIMPL
-        case VOCTRL_GET_UNFS_WINDOW_SIZE:
-            let sizeData = data!.assumingMemoryBound(to: Int32.self)
-            let size = UnsafeMutableBufferPointer(start: sizeData, count: 2)
-            let rect = (Bool(option.vo.hidpi_window_scale) ? window?.unfsContentFrame
-                : window?.unfsContentFramePixel) ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
-
-            size[0] = Int32(rect.size.width)
-            size[1] = Int32(rect.size.height)
-            return VO_TRUE
         case VOCTRL_SET_UNFS_WINDOW_SIZE:
             let sizeData = data!.assumingMemoryBound(to: Int32.self)
             let size = UnsafeBufferPointer(start: sizeData, count: 2)
-            var rect = NSRect(x: 0, y: 0, width: CGFloat(size[0]), height: CGFloat(size[1]))
-            DispatchQueue.main.async {
-                if let screen = self.window?.currentScreen, !Bool(self.option.vo.hidpi_window_scale) {
+            let requested = (size[0], size[1])
+
+            pendingUnfsSizeLock.withLock { pendingUnfsSize = requested }
+            var rect = NSRect(x: 0, y: 0, width: CGFloat(requested.0), height: CGFloat(requested.1))
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                guard let win = self.window else {
+                    self.pendingUnfsSizeLock.withLock {
+                        if let pending = self.pendingUnfsSize, pending == requested {
+                            self.pendingUnfsSize = nil
+                        }
+                    }
+                    return
+                }
+                if !win.pinchGestureActive {
+                    win.cancelPinchSession()
+                    win.resetVideoReferenceBox()
+                }
+                if let screen = win.currentScreen, !Bool(self.option.vo.hidpi_window_scale) {
                     rect = screen.convertRectFromBacking(rect)
                 }
-                self.window?.updateSize(rect.size)
+                let targetSize = rect.size
+                if !win.pinchGestureActive {
+                    win.beginResizeSuppression(reason: "external")
+                    self.flushCleanFrameBeforeResize { [weak self, weak win] in
+                        guard let self = self, let win = win else { return }
+                        if !self.isQuitting {
+                            win.updateSize(targetSize)
+                            win.noteExternalResizeActivity()
+                        } else {
+                            win.endResizeSuppression(reason: "external")
+                        }
+                        self.pendingUnfsSizeLock.withLock {
+                            if let pending = self.pendingUnfsSize, pending == requested {
+                                self.pendingUnfsSize = nil
+                            }
+                        }
+                    }
+                } else {
+                    win.updateSize(targetSize)
+                    // clear only if no newer size was requested in the meantime
+                    self.pendingUnfsSizeLock.withLock {
+                        if let pending = self.pendingUnfsSize, pending == requested {
+                            self.pendingUnfsSize = nil
+                        }
+                    }
+                }
             }
-            return VO_TRUE
-        case VOCTRL_GET_DISPLAY_NAMES:
-            let dnames = data!.assumingMemoryBound(to: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?.self)
-            var array: UnsafeMutablePointer<UnsafeMutablePointer<Int8>?>?
-            var count: Int32 = 0
-            let displayName = getCurrentScreen()?.uniqueName ?? "Unknown"
-
-            app_bridge_tarray_append(nil, &array, &count, ta_xstrdup(nil, displayName))
-            app_bridge_tarray_append(nil, &array, &count, nil)
-            dnames.pointee = array
-            return VO_TRUE
-        case VOCTRL_GET_DISPLAY_RES:
-            guard let screen = getCurrentScreen() else {
-                log.warning("No Screen available to retrieve frame")
-                return VO_NOTAVAIL
-            }
-            let sizeData = data!.assumingMemoryBound(to: Int32.self)
-            let size = UnsafeMutableBufferPointer(start: sizeData, count: 2)
-            let frame = screen.convertRectToBacking(screen.frame)
-            size[0] = Int32(frame.size.width)
-            size[1] = Int32(frame.size.height)
-            return VO_TRUE
-        case VOCTRL_GET_FOCUSED:
-            let focus = data!.assumingMemoryBound(to: CBool.self)
-            focus.pointee = NSApp.isActive
             return VO_TRUE
         case VOCTRL_UPDATE_WINDOW_TITLE:
             let title = String(cString: data!.assumingMemoryBound(to: CChar.self))

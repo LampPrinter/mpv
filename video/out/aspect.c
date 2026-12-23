@@ -132,6 +132,19 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
                           struct mp_rect *out_dst,
                           struct mp_osd_res *out_osd)
 {
+    mp_get_src_dst_rects_ex(log, opts, vo_caps, video,
+                            window_w, window_h, 0, 0, monitor_par,
+                            out_src, out_dst, out_osd);
+}
+
+void mp_get_src_dst_rects_ex(struct mp_log *log, struct mp_vo_opts *opts,
+                             int vo_caps, struct mp_image_params *video,
+                             int window_w, int window_h,
+                             int layout_w, int layout_h, double monitor_par,
+                             struct mp_rect *out_src,
+                             struct mp_rect *out_dst,
+                             struct mp_osd_res *out_osd)
+{
     int src_w = video->w;
     int src_h = video->h;
     int src_dw, src_dh;
@@ -171,8 +184,18 @@ void mp_get_src_dst_rects(struct mp_log *log, struct mp_vo_opts *opts,
 
     if (opts->keepaspect) {
         int scaled_width, scaled_height;
+        int fit_w = vid_window_w;
+        int fit_h = vid_window_h;
+        if (layout_w > 0 && layout_h > 0) {
+            int l_mx[2] = {0};
+            int l_my[2] = {0};
+            calc_margin(opts->margin_x, l_mx, layout_w);
+            calc_margin(opts->margin_y, l_my, layout_h);
+            fit_w = MPMAX(1, layout_w - l_mx[0] - l_mx[1]);
+            fit_h = MPMAX(1, layout_h - l_my[0] - l_my[1]);
+        }
         aspect_calc_panscan(opts, src_w, src_h, src_dw, src_dh, opts->unscaled,
-                            vid_window_w, vid_window_h, monitor_par,
+                            fit_w, fit_h, monitor_par,
                             &scaled_width, &scaled_height);
         src_dst_split_scaling(src_w, vid_window_w, scaled_width,
                               opts->zoom, opts->align_x, opts->pan_x, opts->scale_x,

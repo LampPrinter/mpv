@@ -20,6 +20,7 @@ import Cocoa
 class TitleBar: NSVisualEffectView {
     unowned var common: Common
     var option: OptionHelper { return common.option }
+    private var mouseUpMonitor: Any?
 
     var systemBar: NSView? { return common.window?.standardWindowButton(.closeButton)?.superview }
     static var height: CGFloat {
@@ -50,9 +51,16 @@ class TitleBar: NSVisualEffectView {
         set(color: option.mac.macos_title_bar_color)
 
         // workaround for mouse up events that are prevented by system events like snap to position
-        NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { (event) -> NSEvent? in
-            self.common.window?.isMoving = false
+        mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] (event) -> NSEvent? in
+            self?.common.window?.isMoving = false
+            self?.common.view?.hasMouseDown = false
             return event
+        }
+    }
+
+    deinit {
+        if let monitor = mouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
         }
     }
 
@@ -120,6 +128,7 @@ class TitleBar: NSVisualEffectView {
     func show() {
         guard let window = common.window else { return }
         if !window.border && !window.isInFullscreen { return }
+        if window.autoTransitionActive { return }
         let loc = common.view?.convert(window.mouseLocationOutsideOfEventStream, from: nil)
 
         buttons.forEach { $0.isHidden = false }
@@ -144,6 +153,16 @@ class TitleBar: NSVisualEffectView {
         if window.isInFullscreen && !window.isAnimating {
             alphaValue = 0
             isHidden = true
+            return
+        }
+        if duration <= 0.0 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            systemBar?.alphaValue = 0
+            alphaValue = 0
+            buttons.forEach { $0.isHidden = true }
+            isHidden = true
+            CATransaction.commit()
             return
         }
         NSAnimationContext.runAnimationGroup({ (context) in
