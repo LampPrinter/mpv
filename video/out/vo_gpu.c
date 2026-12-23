@@ -251,6 +251,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
     return r;
 }
 
+static bool control_ts(struct vo *vo, uint32_t request, void *data, int *ret)
+{
+    struct gpu_priv *p = vo->priv;
+    if (p->ctx && p->ctx->fns->control_ts)
+        return p->ctx->fns->control_ts(p->ctx, request, data, ret);
+    return false;
+}
+
 static void wakeup(struct vo *vo)
 {
     struct gpu_priv *p = vo->priv;
@@ -332,6 +340,7 @@ const struct vo_driver video_out_gpu = {
     .query_format = query_format,
     .reconfig = reconfig,
     .control = control,
+    .control_ts = control_ts,
     .get_image = get_image,
     .draw_frame = draw_frame,
     .flip_page = flip_page,

@@ -58,10 +58,11 @@ static void log_cb_probing(void *priv, enum pl_log_level level, const char *msg)
 
 pl_log mppl_log_create(void *tactx, struct mp_log *log)
 {
+    struct mp_log *pl_mp_log = mp_log_new(tactx, log, "libplacebo");
     return pl_log_create(PL_API_VER, &(struct pl_log_params) {
         .log_cb     = log_cb,
-        .log_level  = determine_pl_log_level(log),
-        .log_priv   = mp_log_new(tactx, log, "libplacebo"),
+        .log_level  = determine_pl_log_level(pl_mp_log),
+        .log_priv   = pl_mp_log,
     });
 }
 

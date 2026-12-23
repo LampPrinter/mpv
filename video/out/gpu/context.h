@@ -47,6 +47,10 @@ struct ra_ctx_fns {
     // This behaves exactly like vo_driver.control().
     int (*control)(struct ra_ctx *ctx, int *events, int request, void *arg);
 
+    // Optional thread-safe, non-blocking fast path for read-only control()
+    // requests (see vo_driver.control_ts).
+    bool (*control_ts)(struct ra_ctx *ctx, int request, void *arg, int *ret);
+
     // These behave exactly like vo_driver.wakeup/wait_events. They are
     // optional.
     void (*wakeup)(struct ra_ctx *ctx);

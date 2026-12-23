@@ -212,7 +212,7 @@ bool mpgl_osd_draw_prepare(struct mpgl_osd *ctx, int index,
     gl_sc_uniform_texture(sc, "osdtex", part->texture);
     switch (fmt) {
     case SUBBITMAP_BGRA: {
-        GLSL(color = texture(osdtex, texcoord).bgra;)
+        GLSL(color = texture(osdtex, texcoord).bgra * ass_color.a;)
         break;
     }
     case SUBBITMAP_LIBASS: {
@@ -252,16 +252,31 @@ static void generate_verts(struct mpgl_osd_part *part, struct gl_transform t)
 
     for (int n = 0; n < part->num_subparts; n++) {
         struct sub_bitmap *b = &part->subparts[n];
+        if (part->format == SUBBITMAP_BGRA && b->bgra.transparency >= 255)
+            continue;
         struct vertex *va = &part->vertices[part->num_vertices];
 
-        // NOTE: the blend color is used with SUBBITMAP_LIBASS only, so it
-        //       doesn't matter that we upload garbage for the other formats
-        uint32_t c = b->libass.color;
-        uint8_t color[4] = { c >> 24, (c >> 16) & 0xff,
-                            (c >> 8) & 0xff, 255 - (c & 0xff) };
+        uint8_t color[4];
+        if (part->format == SUBBITMAP_LIBASS) {
+            uint32_t c = b->libass.color;
+            color[0] = c >> 24;
+            color[1] = (c >> 16) & 0xff;
+            color[2] = (c >> 8) & 0xff;
+            color[3] = 255 - (c & 0xff);
+        } else {
+            color[0] = 255;
+            color[1] = 255;
+            color[2] = 255;
+            color[3] = 255 - b->bgra.transparency;
+        }
+
+        float x0 = (part->format == SUBBITMAP_BGRA && b->bgra.has_frect) ? b->bgra.dx0 : b->x;
+        float y0 = (part->format == SUBBITMAP_BGRA && b->bgra.has_frect) ? b->bgra.dy0 : b->y;
+        float x1 = (part->format == SUBBITMAP_BGRA && b->bgra.has_frect) ? b->bgra.dx1 : (b->x + b->dw);
+        float y1 = (part->format == SUBBITMAP_BGRA && b->bgra.has_frect) ? b->bgra.dy1 : (b->y + b->dh);
 
         write_quad(va, t,
-                   b->x, b->y, b->x + b->dw, b->y + b->dh,
+                   x0, y0, x1, y1,
                    b->src_x, b->src_y, b->src_x + b->w, b->src_y + b->h,
                    part->w, part->h, color);
 

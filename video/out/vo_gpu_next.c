@@ -39,6 +39,11 @@ struct priv {
     pl_swapchain sw;
     struct mppl_video *renderer;
     bool frame_pending;
+    bool pending_render_ok;
+    struct pl_swapchain_frame pending_swframe;
+    int pending_fb_depth;
+    struct pl_color_space pending_hint;
+    bool pending_has_hint;
     struct mp_image_params target_params;
 };
 
@@ -75,6 +80,8 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
     if (sw->fns->target_csp)
         display_csp = sw->fns->target_csp(sw);
     float display_ref_luma = sw->fns->target_ref_luma ? sw->fns->target_ref_luma(sw) : 0;
+    mppl_video_set_live_resize(p->renderer, vo->live_resize);
+    mppl_video_set_scrub_active(p->renderer, vo_is_scrub_active(vo));
     mppl_video_begin_frame(p->renderer, frame, display_csp, display_ref_luma);
 
     struct pl_color_space hint = {0};
@@ -102,6 +109,12 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
                                       hint_mode == MPPL_VIDEO_HINT_NONE ? NULL : &hint,
                                       &target_params);
     p->frame_pending = true;
+    p->pending_render_ok = ok;
+    p->pending_swframe = swframe;
+    p->pending_fb_depth = fb_depth;
+    p->pending_has_hint = (hint_mode != MPPL_VIDEO_HINT_NONE);
+    if (p->pending_has_hint)
+        p->pending_hint = hint;
     if (!ok)
         return VO_TRUE;
 
@@ -127,6 +140,7 @@ static void flip_page(struct vo *vo)
         if (!pl_swapchain_submit_frame(p->sw))
             MP_ERR(vo, "Failed presenting frame!\n");
         p->frame_pending = false;
+        p->pending_render_ok = false;
     }
 
     gpu_ctx_swap_buffers(p->context);
@@ -168,6 +182,8 @@ static void resize(struct vo *vo)
     struct mp_rect src, dst;
     struct mp_osd_res osd;
     vo_get_src_dst_rects(vo, &src, &dst, &osd);
+    if (vo->osd && osd.w > 0 && osd.h > 0)
+        osd_set_vo_res(vo->osd, osd);
     if (vo->dwidth && vo->dheight) {
         gpu_ctx_resize(p->context, vo->dwidth, vo->dheight);
         vo->want_redraw = true;
@@ -254,6 +270,21 @@ static int control(struct vo *vo, uint32_t request, void *data)
         mppl_video_reset(p->renderer);
         return VO_TRUE;
 
+    case VOCTRL_REFRESH_PENDING_OSD: {
+        if (!p->frame_pending || !p->pending_render_ok || !data)
+            return VO_FALSE;
+        struct vo_frame refresh = *(struct vo_frame *)data;
+        refresh.redraw = true;
+        refresh.repeat = false;
+        refresh.still = true;
+        struct mp_image_params target_params;
+        bool ok = mppl_video_refresh_pending_osd(p->renderer, &refresh, &p->pending_swframe,
+                                                 p->pending_fb_depth,
+                                                 p->pending_has_hint ? &p->pending_hint : NULL,
+                                                 &target_params);
+        return ok ? VO_TRUE : VO_FALSE;
+    }
+
     case VOCTRL_PERFORMANCE_DATA:
         mppl_video_perfdata(p->renderer, data);
         return true;
@@ -284,6 +315,14 @@ static int control(struct vo *vo, uint32_t request, void *data)
     vo_event(vo, events);
 
     return r;
+}
+
+static bool control_ts(struct vo *vo, uint32_t request, void *data, int *ret)
+{
+    struct priv *p = vo->priv;
+    if (p->ra_ctx && p->ra_ctx->fns->control_ts)
+        return p->ra_ctx->fns->control_ts(p->ra_ctx, request, data, ret);
+    return false;
 }
 
 static void wakeup(struct vo *vo)
@@ -360,6 +399,7 @@ const struct vo_driver video_out_gpu_next = {
     .query_format = query_format,
     .reconfig = reconfig,
     .control = control,
+    .control_ts = control_ts,
     .get_image = get_image,
     .get_image_ts = get_image_ts,
     .draw_frame = draw_frame,

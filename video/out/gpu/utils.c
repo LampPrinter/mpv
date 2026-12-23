@@ -79,6 +79,7 @@ bool gpu_get_auto_param(const struct mp_image *mpi, struct bstr name, double *ou
         {       "scene_avg", params->color.hdr.scene_avg    },
         {        "max_pq_y", params->color.hdr.max_pq_y     },
         {        "avg_pq_y", params->color.hdr.avg_pq_y     },
+        {       "is_bt2020", params->color.primaries == PL_COLOR_PRIM_BT_2020 ? 1.0 : 0.0 },
     };
 
     for (int n = 0; n < MP_ARRAY_SIZE(opts); n++) {
