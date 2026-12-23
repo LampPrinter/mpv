@@ -27,7 +27,10 @@ struct ass_state {
     struct ass_library *library;
     int res_x, res_y;
     bool changed;
+    bool had_images;
     struct mp_osd_res vo_res; // last known value
+    struct ass_image *cached_img;
+    bool cached_img_valid;
 };
 
 struct osd_object {
@@ -53,30 +56,46 @@ struct osd_object {
     int vo_change_id;
     struct mp_osd_res vo_res;
     bool vo_had_output;
+    bool stale_on_resize;
+    bool was_hiding_non_keep;
 
     // Internally used by osd_libass.c
     bool changed;
     struct ass_state ass;
     struct mp_sub_packer *sub_packer;
     struct sub_bitmap_copy_cache *copy_cache;
+    struct mp_sub_packer *z_packers[2];
+    struct sub_bitmap_copy_cache *z_copy_caches[2];
+    int z_vo_change_id[2];
+    bool z_vo_had_output[2];
+    int last_z_num_splits;
+    int last_z_splits[2];
     struct ass_image **ass_imgs;
 };
 
 struct osd_external {
     struct osd_external_ass ov;
     struct ass_state ass;
+    bool stale_on_resize;
+    bool was_suppressed;
 };
 
 struct osd_state {
     mp_mutex lock;
 
-    struct osd_object *objs[MAX_OSD_PARTS];
+    struct osd_object *objs[OSDTYPE_COUNT];
 
     bool render_subs_in_filter;
     _Atomic double force_video_pts;
+    _Atomic bool force_window;
+    _Atomic bool suppress_external;
+    _Atomic bool last_render_suppressed_external;
+    _Atomic bool subs_frozen;
+    int64_t resize_suppress_until_ns;
 
     bool want_redraw;
     bool want_redraw_notification;
+    struct mp_osd_res latest_vo_res;
 
     struct m_config_cache *opts_cache;
     struct mp_osd_render_opts *opts;
@@ -90,6 +109,10 @@ struct osd_state {
 // defined in osd_libass.c
 struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
                                            struct osd_object *obj, int format);
+void osd_object_get_bitmaps_z_bands(struct osd_state *osd,
+                                    struct osd_object *obj, int format,
+                                    const int *splits, int num_splits,
+                                    struct sub_bitmaps *out[3]);
 void osd_destroy_backend(struct osd_state *osd);
 
 #endif

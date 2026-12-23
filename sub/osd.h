@@ -66,6 +66,23 @@ struct sub_bitmap {
             // The bitmap is in the video's colorspace, including HDR
             // metadata. primaries and transfer are ignored.
             bool video_color_space;
+            // Optional virtual coordinate space (0 = raw physical pixels).
+            // When res_x > 0 && res_y > 0, (vx, vy, vdw, vdh) are scaled against
+            // live vo_res on the VO thread in lockstep with ASS overlays.
+            double res_x, res_y;
+            double vx, vy, vdw, vdh;
+            float dx0, dy0, dx1, dy1;
+            bool has_frect;
+            // Transparency (0 = opaque default, 255 = fully transparent).
+            uint8_t transparency;
+            // Keep visible and proportionally rescaled during window live-resize.
+            bool keep_on_resize;
+            // Optional GPU SDF rounded-corner radius in virtual (res_x/res_y)
+            // units, or destination pixels when res_x/res_y == 0.
+            float corner_radius;
+            float corner_radius_px;
+            // Optional z-order shared with osd-overlay (INT_MAX = default top).
+            int z;
         } bgra;
     };
 };
@@ -92,6 +109,7 @@ struct sub_bitmaps {
     int packed_w, packed_h;
 
     int change_id;  // Incremented on each change (0 is never used)
+    int bitmap_id;  // Optional ID tracking packed pixel contents independently of geometry
 
     bool video_color_space; // True if the bitmap is in video color space
 };
@@ -109,6 +127,10 @@ struct sub_bitmap_list {
     // and you cannot index items[] with render_index.
     struct sub_bitmaps **items;
     int num_items;
+
+    // True when OSD_DRAW_SKIP_FROZEN_SUBS skipped rendering subtitle objects
+    // during an in-flight seek so callers can preserve existing sub overlays.
+    bool subs_frozen;
 };
 
 struct sub_bitmap_copy_cache;
@@ -124,7 +146,8 @@ struct mp_osd_res {
 bool osd_res_equals(struct mp_osd_res a, struct mp_osd_res b);
 
 // 0 <= sub_bitmaps.render_index < MAX_OSD_PARTS
-#define MAX_OSD_PARTS 6
+// Slots 0..5 correspond to OSDTYPE_*; slots 6..9 are dynamic z-interleaved bands.
+#define MAX_OSD_PARTS 10
 
 // Start of OSD symbols in osd_font.pfb
 #define OSD_CODEPOINTS 0xE000
@@ -210,6 +233,14 @@ bool osd_get_render_subs_in_filter(struct osd_state *osd);
 void osd_set_render_subs_in_filter(struct osd_state *osd, bool s);
 void osd_set_force_video_pts(struct osd_state *osd, double video_pts);
 double osd_get_force_video_pts(struct osd_state *osd);
+void osd_set_force_window(struct osd_state *osd, bool force_window);
+void osd_set_vo_res(struct osd_state *osd, struct mp_osd_res res);
+void osd_set_suppress_external(struct osd_state *osd, bool suppress);
+bool osd_get_suppress_external(struct osd_state *osd);
+bool osd_has_visible_external(struct osd_state *osd);
+bool osd_last_render_suppressed_external(struct osd_state *osd);
+void osd_set_subs_frozen(struct osd_state *osd, bool frozen);
+bool osd_get_subs_frozen(struct osd_state *osd);
 
 struct osd_progbar_state {
     int type;           // <0: disabled, 1-255: symbol, else: no symbol
@@ -222,9 +253,10 @@ void osd_set_progbar(struct osd_state *osd, struct osd_progbar_state *s);
 void osd_set_bitmaps(struct osd_state *osd, int type, struct sub_bitmaps *imgs);
 
 enum mp_osd_draw_flags {
-    OSD_DRAW_SUB_FILTER = (1 << 0),
-    OSD_DRAW_SUB_ONLY   = (1 << 1),
-    OSD_DRAW_OSD_ONLY   = (1 << 2),
+    OSD_DRAW_SUB_FILTER       = (1 << 0),
+    OSD_DRAW_SUB_ONLY         = (1 << 1),
+    OSD_DRAW_OSD_ONLY         = (1 << 2),
+    OSD_DRAW_SKIP_FROZEN_SUBS = (1 << 3),
 };
 
 void osd_draw(struct osd_state *osd, struct mp_osd_res res,
@@ -263,6 +295,7 @@ struct osd_external_ass {
     int res_x, res_y;
     int z;
     bool hidden;
+    bool keep_on_resize;
 
     double *out_rc; // hack to pass boundary rect, [x0, y0, x1, y1]
 };

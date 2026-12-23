@@ -25,6 +25,7 @@
 #include "misc/bstr.h"
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/timer.h"
 #include "osd.h"
 #include "osd_state.h"
 
@@ -63,6 +64,9 @@ static void create_ass_renderer(struct osd_state *osd, struct ass_state *ass)
 
 static void destroy_ass_renderer(struct ass_state *ass)
 {
+    ass->cached_img = NULL;
+    ass->cached_img_valid = false;
+    ass->had_images = false;
     if (ass->track)
         ass_free_track(ass->track);
     ass->track = NULL;
@@ -84,12 +88,15 @@ static void destroy_external(struct osd_external *ext)
 
 void osd_destroy_backend(struct osd_state *osd)
 {
-    for (int n = 0; n < MAX_OSD_PARTS; n++) {
+    for (int n = 0; n < OSDTYPE_COUNT; n++) {
         struct osd_object *obj = osd->objs[n];
         destroy_ass_renderer(&obj->ass);
         for (int i = 0; i < obj->num_externals; i++)
             destroy_external(obj->externals[i]);
         obj->num_externals = 0;
+        TA_FREEP(&obj->copy_cache);
+        TA_FREEP(&obj->z_copy_caches[0]);
+        TA_FREEP(&obj->z_copy_caches[1]);
     }
 }
 
@@ -98,6 +105,9 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
     ASS_Track *track = ass->track;
     int old_res_x = track->PlayResX;
     int old_res_y = track->PlayResY;
+    bool vo_res_changed = (ass->vo_res.w != vo_res->w ||
+                           ass->vo_res.h != vo_res->h ||
+                           ass->vo_res.display_par != vo_res->display_par);
 
     ass->vo_res = *vo_res;
 
@@ -107,6 +117,11 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
 
     track->PlayResY = ass->res_y ? ass->res_y : MP_ASS_FONT_PLAYRESY;
     track->PlayResX = ass->res_x ? ass->res_x : track->PlayResY * aspect;
+
+    if (vo_res_changed || old_res_x != track->PlayResX || old_res_y != track->PlayResY) {
+        ass->cached_img = NULL;
+        ass->cached_img_valid = false;
+    }
 
     // Force libass to clear its internal cache - it doesn't check for
     // PlayRes changes itself.
@@ -189,6 +204,8 @@ static ASS_Event *add_osd_ass_event(ASS_Track *track, const char *style,
 
 static void clear_ass(struct ass_state *ass)
 {
+    ass->cached_img = NULL;
+    ass->cached_img_valid = false;
     if (ass->track)
         ass_flush_events(ass->track);
 }
@@ -610,6 +627,8 @@ void osd_set_external(struct osd_state *osd, struct osd_external_ass *ov)
     zorder_changed |= entry->ov.z != ov->z;
     entry->ov.z = ov->z;
     entry->ov.hidden = ov->hidden;
+    entry->ov.keep_on_resize = ov->keep_on_resize;
+    entry->stale_on_resize = false;
 
     update_external(osd, obj, entry);
 
@@ -668,13 +687,33 @@ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
         return;
     }
 
+    bool res_same = (ass->vo_res.w == res->w &&
+                     ass->vo_res.h == res->h &&
+                     ass->vo_res.display_par == res->display_par);
+
+    if (ass->cached_img_valid && res_same && !ass->changed) {
+        *img_list = ass->cached_img;
+        return;
+    }
+
     update_playres(ass, res);
 
     ass_set_frame_size(ass->render, res->w, res->h);
     ass_set_pixel_aspect(ass->render, res->display_par);
 
-    int ass_changed;
-    *img_list = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
+    // libass reports a change for every render of a track without events,
+    // which is really changed only if previously there were images.
+    // Track prev_had so images -> empty -> identical images still flags changed.
+    bool prev_had = ass->had_images;
+    int ass_changed = prev_had;
+    *img_list = NULL;
+    if (ass->track->n_events)
+        *img_list = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
+    ass->had_images = *img_list != NULL;
+    if (ass->had_images != prev_had)
+        ass_changed = 1;
+    ass->cached_img = *img_list;
+    ass->cached_img_valid = true;
 
     ass->changed |= ass_changed;
 
@@ -701,23 +740,133 @@ struct sub_bitmaps *osd_object_get_bitmaps(struct osd_state *osd,
 
     MP_TARRAY_GROW(obj, obj->ass_imgs, obj->num_externals + 1);
 
+    bool force_win = atomic_load(&osd->force_window);
+    bool suppress_ext = !force_win && atomic_load(&osd->suppress_external);
+    bool stale_window = !force_win && osd->resize_suppress_until_ns > 0 &&
+                        mp_time_ns() < osd->resize_suppress_until_ns;
+
     append_ass(&obj->ass, &obj->vo_res, &obj->ass_imgs[0], &obj->changed);
     for (int n = 0; n < obj->num_externals; n++) {
-        if (obj->externals[n]->ov.hidden) {
-            update_playres(&obj->externals[n]->ass, &obj->vo_res);
+        struct osd_external *ext = obj->externals[n];
+        bool hide_entry = ext->ov.hidden ||
+            (!ext->ov.keep_on_resize &&
+             (suppress_ext || (stale_window && ext->stale_on_resize)));
+        if (hide_entry != ext->was_suppressed) {
+            ext->was_suppressed = hide_entry;
+            obj->changed = true;
+        }
+        if (hide_entry) {
+            update_playres(&ext->ass, &obj->vo_res);
             obj->ass_imgs[n + 1] = NULL;
         } else {
-            append_ass(&obj->externals[n]->ass, &obj->vo_res,
+            append_ass(&ext->ass, &obj->vo_res,
                        &obj->ass_imgs[n + 1], &obj->changed);
         }
     }
 
 done:;
+    bool split_changed = obj->last_z_num_splits != 0;
+    obj->last_z_num_splits = 0;
     struct sub_bitmaps out_imgs = {0};
     mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, obj->num_externals + 1,
-                       obj->changed, false, format, &out_imgs);
+                           obj->changed || split_changed, false, format, &out_imgs);
 
     obj->changed = false;
 
     return sub_bitmaps_copy(&obj->copy_cache, &out_imgs);
+}
+
+void osd_object_get_bitmaps_z_bands(struct osd_state *osd,
+                                    struct osd_object *obj, int format,
+                                    const int *splits, int num_splits,
+                                    struct sub_bitmaps *out[3])
+{
+    out[0] = out[1] = out[2] = NULL;
+    if (num_splits <= 0) {
+        out[0] = osd_object_get_bitmaps(osd, obj, format);
+        return;
+    }
+    if (num_splits > 2)
+        num_splits = 2;
+
+    if (!obj->sub_packer)
+        obj->sub_packer = mp_sub_packer_alloc(obj);
+    for (int b = 0; b < num_splits; b++) {
+        if (!obj->z_packers[b])
+            obj->z_packers[b] = mp_sub_packer_alloc(obj);
+    }
+
+    MP_TARRAY_GROW(obj, obj->ass_imgs, obj->num_externals + 1);
+
+    bool force_win = atomic_load(&osd->force_window);
+    bool suppress_ext = !force_win && atomic_load(&osd->suppress_external);
+    bool stale_window = !force_win && osd->resize_suppress_until_ns > 0 &&
+                        mp_time_ns() < osd->resize_suppress_until_ns;
+
+    append_ass(&obj->ass, &obj->vo_res, &obj->ass_imgs[0], &obj->changed);
+    for (int n = 0; n < obj->num_externals; n++) {
+        struct osd_external *ext = obj->externals[n];
+        bool hide_entry = ext->ov.hidden ||
+            (!ext->ov.keep_on_resize &&
+             (suppress_ext || (stale_window && ext->stale_on_resize)));
+        if (hide_entry != ext->was_suppressed) {
+            ext->was_suppressed = hide_entry;
+            obj->changed = true;
+        }
+        if (hide_entry) {
+            update_playres(&ext->ass, &obj->vo_res);
+            obj->ass_imgs[n + 1] = NULL;
+        } else {
+            append_ass(&ext->ass, &obj->vo_res,
+                       &obj->ass_imgs[n + 1], &obj->changed);
+        }
+    }
+
+    bool splits_changed = obj->last_z_num_splits != num_splits;
+    for (int b = 0; b < num_splits && !splits_changed; b++) {
+        if (obj->last_z_splits[b] != splits[b])
+            splits_changed = true;
+    }
+    obj->last_z_num_splits = num_splits;
+    for (int b = 0; b < num_splits; b++)
+        obj->last_z_splits[b] = splits[b];
+
+    bool changed = obj->changed || splits_changed;
+    obj->changed = false;
+
+    // obj->externals[] is sorted ascending by ov.z; find band slice ranges.
+    // Band 0: ass_imgs[0] + externals with z <= splits[0]
+    // Band 1: externals with splits[0] < z <= splits[1] (or > splits[0] if num_splits == 1)
+    // Band 2: externals with z > splits[1] (when num_splits == 2)
+    int cut0 = 0;
+    while (cut0 < obj->num_externals && obj->externals[cut0]->ov.z <= splits[0])
+        cut0++;
+    int cut1 = obj->num_externals;
+    if (num_splits == 2) {
+        cut1 = cut0;
+        while (cut1 < obj->num_externals && obj->externals[cut1]->ov.z <= splits[1])
+            cut1++;
+    }
+
+    // Band 0 (indices 0 .. cut0 in ass_imgs)
+    {
+        struct sub_bitmaps tmp = {0};
+        mp_sub_packer_pack_ass(obj->sub_packer, obj->ass_imgs, cut0 + 1,
+                               changed, false, format, &tmp);
+        out[0] = sub_bitmaps_copy(&obj->copy_cache, &tmp);
+    }
+    // Band 1 (externals [cut0 .. cut1))
+    if (cut1 > cut0) {
+        struct sub_bitmaps tmp = {0};
+        mp_sub_packer_pack_ass(obj->z_packers[0], obj->ass_imgs + 1 + cut0,
+                               cut1 - cut0, changed, false, format, &tmp);
+        out[1] = sub_bitmaps_copy(&obj->z_copy_caches[0], &tmp);
+    }
+    // Band 2 (externals [cut1 .. num_externals))
+    if (num_splits == 2 && obj->num_externals > cut1) {
+        struct sub_bitmaps tmp = {0};
+        mp_sub_packer_pack_ass(obj->z_packers[1], obj->ass_imgs + 1 + cut1,
+                               obj->num_externals - cut1, changed, false, format, &tmp);
+        out[2] = sub_bitmaps_copy(&obj->z_copy_caches[1], &tmp);
+    }
 }
