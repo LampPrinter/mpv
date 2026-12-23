@@ -10,10 +10,15 @@ import dylib_unhell
 
 
 def bundle_path(binary_name):
-    return f"{binary_name}.app"
+    base = os.path.basename(binary_name)
+    app_name = "MPV.app" if base == "mpv" else f"{base}.app"
+    return os.path.join(os.path.dirname(binary_name), app_name)
 
 def bundle_name(binary_name):
     return os.path.basename(bundle_path(binary_name))
+
+def skeleton_name(binary_name):
+    return f"{os.path.basename(binary_name)}.app"
 
 def target_plist(binary_name):
     return os.path.join(bundle_path(binary_name), "Contents", "Info.plist")
@@ -29,7 +34,7 @@ def copy_bundle(binary_name, src_path):
     if os.path.isdir(bundle_path(binary_name)):
         shutil.rmtree(bundle_path(binary_name))
     shutil.copytree(
-        os.path.join(src_path, "TOOLS", "osxbundle", bundle_name(binary_name)),
+        os.path.join(src_path, "TOOLS", "osxbundle", skeleton_name(binary_name)),
         bundle_path(binary_name))
 
 def copy_binary(binary_name):
