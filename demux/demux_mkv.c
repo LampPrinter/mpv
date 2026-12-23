@@ -211,6 +211,8 @@ typedef struct mkv_demuxer {
     mkv_index_t *indexes;
     size_t num_indexes;
     bool index_complete;
+    bool need_seek_to_first_cluster;
+    int64_t deferred_start_pos;
 
     int edition_id;
 
@@ -251,7 +253,7 @@ struct demux_mkv_opts {
     double subtitle_preroll_secs_index;
     int probe_duration;
     bool probe_start_time;
-    bool crop_compat;
+    int crop_compat;
 };
 
 const struct m_sub_options demux_mkv_conf = {
@@ -265,7 +267,8 @@ const struct m_sub_options demux_mkv_conf = {
         {"probe-video-duration", OPT_CHOICE(probe_duration,
             {"no", 0}, {"yes", 1}, {"full", 2})},
         {"probe-start-time", OPT_BOOL(probe_start_time)},
-        {"crop-compat", OPT_BOOL(crop_compat)},
+        {"crop-compat", OPT_CHOICE(crop_compat,
+            {"no", 0}, {"yes", 1}, {"auto", 2})},
         {0}
     },
     .size = sizeof(struct demux_mkv_opts),
@@ -274,7 +277,7 @@ const struct m_sub_options demux_mkv_conf = {
         .subtitle_preroll_secs = 1.0,
         .subtitle_preroll_secs_index = 10.0,
         .probe_start_time = true,
-        .crop_compat = true,
+        .crop_compat = 2,
     },
     .change_flags = UPDATE_DEMUXER,
 };
@@ -1031,8 +1034,15 @@ static int demux_mkv_read_tracks(demuxer_t *demuxer)
     mkv_d->tracks = talloc_zero_array(mkv_d, struct mkv_track*,
                                       tracks.n_track_entry);
     for (int i = 0; i < tracks.n_track_entry; i++) {
+        struct ebml_track_entry *entry = &tracks.track_entry[i];
+        if (!entry->n_track_number || !entry->track_number ||
+            !entry->n_track_type || !entry->track_type ||
+            !entry->codec_id || !entry->codec_id[0]) {
+            MP_WARN(demuxer, "Ignoring malformed TrackEntry.\n");
+            continue;
+        }
         MP_DBG(demuxer, "| + a track...\n");
-        parse_trackentry(demuxer, &tracks.track_entry[i]);
+        parse_trackentry(demuxer, entry);
     }
     talloc_free(parse_ctx.talloc_ctx);
     return 0;
@@ -1764,8 +1774,22 @@ static int demux_mkv_open_video(demuxer_t *demuxer, mkv_track_t *track, int idx)
     // <https://github.com/ietf-wg-cellar/matroska-specification/pull/947>
     // <https://gitlab.com/mbunkus/mkvtoolnix/-/issues/2389>
     // <https://github.com/mpv-player/mpv/pull/13446>
-    int crop_compat_w = mkv_d->opts->crop_compat ? track->v_width : mp_rect_w(crop);
-    int crop_compat_h = mkv_d->opts->crop_compat ? track->v_height : mp_rect_h(crop);
+    //
+    // In auto mode, guess which of the two conventions the file follows by
+    // checking which picture the display size has the aspect ratio of.
+    bool crop_compat = mkv_d->opts->crop_compat != 0;
+    if (mkv_d->opts->crop_compat == 2 && sh_v->crop.x1 && track->v_dwidth_set &&
+        track->v_dheight_set && mp_rect_w(crop) > 0 && mp_rect_h(crop) > 0)
+    {
+        uint64_t dw64 = track->v_dwidth, dh64 = track->v_dheight;
+        bool is_full = dw64 * (uint64_t)track->v_height == dh64 * (uint64_t)track->v_width;
+        bool is_cropped = dw64 * (uint64_t)mp_rect_h(crop) == dh64 * (uint64_t)mp_rect_w(crop);
+        if (is_cropped && !is_full)
+            crop_compat = false;
+    }
+
+    int crop_compat_w = crop_compat ? track->v_width : mp_rect_w(crop);
+    int crop_compat_h = crop_compat ? track->v_height : mp_rect_h(crop);
 
     int dw = track->v_dwidth_set ? track->v_dwidth : crop_compat_w;
     int dh = track->v_dheight_set ? track->v_dheight : crop_compat_h;
@@ -2555,7 +2579,9 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     // Read headers that come after the first cluster (i.e. require seeking).
     // Note: reading might increase ->num_headers.
     //       Likewise, ->headers might be reallocated.
-    int only_cue = -1;
+    int num_cues = 0;
+    bool has_other = false;
+    bool has_deferred_tags = false;
     for (int n = 0; n < mkv_d->num_headers; n++) {
         struct header_elem *elem = &mkv_d->headers[n];
         if (elem->parsed)
@@ -2575,13 +2601,25 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
             }
             continue;
         }
-        only_cue = only_cue < 0 && elem->id == MATROSKA_ID_CUES;
+        if (elem->id == MATROSKA_ID_CUES) {
+            num_cues++;
+        } else if (s->is_network && elem->id == MATROSKA_ID_TAGS) {
+            // mkvmerge commonly writes statistics Tags next to Cues at EOF;
+            // skipping them on network open avoids two blocking HTTP seeks.
+            has_deferred_tags = true;
+        } else {
+            has_other = true;
+        }
     }
 
-    // If there's only 1 needed element, and it's the cues, defer reading.
-    if (only_cue == 1) {
+    // If there's only 1 needed element and it's cues (or on network streams,
+    // only cues and/or EOF tags), defer reading to avoid seeking on opening.
+    bool defer_cues = !has_other &&
+                      (num_cues == 1 || (s->is_network && num_cues <= 1 && has_deferred_tags));
+    if (defer_cues) {
         // Read cues when they are needed, to avoid seeking on opening.
-        MP_VERBOSE(demuxer, "Deferring reading cues.\n");
+        if (num_cues > 0)
+            MP_VERBOSE(demuxer, "Deferring reading cues.\n");
     } else {
         // Read them by ascending position to reduce unneeded seeks.
         // O(n^2) because the number of elements is very low.
@@ -2603,9 +2641,17 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
         }
     }
 
-    if (!stream_seek(s, start_pos)) {
-        MP_ERR(demuxer, "Couldn't seek back after reading headers?\n");
-        return -1;
+    bool skip_initial_probes = s->is_network && demuxer->params &&
+                               demuxer->params->has_initial_seek;
+
+    if (!skip_initial_probes || defer_cues || !mkv_d->index_complete) {
+        if (!stream_seek(s, start_pos)) {
+            MP_ERR(demuxer, "Couldn't seek back after reading headers?\n");
+            return -1;
+        }
+    } else {
+        mkv_d->need_seek_to_first_cluster = true;
+        mkv_d->deferred_start_pos = start_pos;
     }
 
     MP_VERBOSE(demuxer, "All headers are parsed!\n");
@@ -2615,11 +2661,15 @@ static int demux_mkv_open(demuxer_t *demuxer, enum demux_check check)
     add_coverart(demuxer);
     process_tags(demuxer);
 
-    probe_first_timestamp(demuxer);
-    if (mkv_d->opts->probe_duration)
-        probe_last_timestamp(demuxer, start_pos);
-    probe_x264_garbage(demuxer);
-    probe_if_image(demuxer);
+    if (!skip_initial_probes) {
+        probe_first_timestamp(demuxer);
+        if (mkv_d->opts->probe_duration)
+            probe_last_timestamp(demuxer, start_pos);
+        probe_x264_garbage(demuxer);
+        probe_if_image(demuxer);
+    } else {
+        MP_VERBOSE(demuxer, "Skipping Cluster-0 probes (initial seek pending).\n");
+    }
 
     return 0;
 }
@@ -3131,7 +3181,7 @@ static int handle_block(demuxer_t *demuxer, struct block_info *block_info)
                                     ? mp_dovi_split_el_stream(track->dovi_split)
                                     : NULL;
     bool need_for_split = split_el && demux_stream_is_selected(split_el);
-    if (!demux_stream_is_selected(stream) && !need_for_split)
+    if (!demux_stream_keep_packets(stream) && !need_for_split)
         return 0;
 
     current_pts = tc / 1e9 - track->codec_delay;
@@ -3441,6 +3491,11 @@ static bool demux_mkv_read_packet(struct demuxer *demuxer,
 {
     struct mkv_demuxer *mkv_d = demuxer->priv;
 
+    if (mkv_d->need_seek_to_first_cluster) {
+        mkv_d->need_seek_to_first_cluster = false;
+        stream_seek(demuxer->stream, mkv_d->deferred_start_pos);
+    }
+
     for (;;) {
         if (mkv_d->num_packets) {
             *pkt = mkv_d->packets[0];
@@ -3598,6 +3653,7 @@ static struct mkv_index *seek_with_cues(struct demuxer *demuxer, int seek_id,
 static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
 {
     mkv_demuxer_t *mkv_d = demuxer->priv;
+    mkv_d->need_seek_to_first_cluster = false;
     int64_t old_pos = stream_tell(demuxer->stream);
     uint64_t v_tnum = -1;
     uint64_t a_tnum = -1;
@@ -3618,7 +3674,7 @@ static void demux_mkv_seek(demuxer_t *demuxer, double seek_pts, int flags)
     int preroll_opt = mkv_d->opts->subtitle_preroll;
     if (preroll_opt == 1 || (preroll_opt == 2 && mkv_d->index_has_durations))
         flags |= SEEK_HR;
-    if (!st_active[STREAM_SUB])
+    if (!st_active[STREAM_SUB] || preroll_opt == 0)
         flags &= ~SEEK_HR;
 
     // Adjust the target a little bit to catch cases where the target position

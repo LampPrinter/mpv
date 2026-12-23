@@ -105,6 +105,7 @@ struct mp_log {
     int max_level;              // minimum log level for this instance
     atomic_int level;           // minimum log level for any outputs
     int terminal_level;         // minimum log level for terminal output
+    int logfile_level;          // minimum log level for log-file output
     atomic_ulong reload_counter;
     bstr partial[MSGL_MAX + 1];
 };
@@ -144,20 +145,25 @@ static void update_loglevel(struct mp_log *log)
     int level = MSGL_STATUS + root->verbose; // default log level
     if (root->really_quiet)
         level = -1;
+    bool explicit_mod = false;
     for (int n = 0; root->msg_levels && root->msg_levels[n * 2 + 0]; n++) {
-        if (match_mod(log->verbose_prefix, root->msg_levels[n * 2 + 0]))
+        if (match_mod(log->verbose_prefix, root->msg_levels[n * 2 + 0])) {
             level = mp_msg_find_level(root->msg_levels[n * 2 + 1]);
+            explicit_mod = true;
+        }
     }
     log->terminal_level = level;
+    int lf_level = explicit_mod ? level : MPMAX(level, MSGL_DEBUG);
+    log->logfile_level = lf_level;
     for (int n = 0; n < log->root->num_buffers; n++) {
         int buffer_level = log->root->buffers[n]->level;
         if (buffer_level == MP_LOG_BUFFER_MSGL_LOGFILE)
-            buffer_level = MSGL_DEBUG;
+            buffer_level = lf_level;
         if (buffer_level != MP_LOG_BUFFER_MSGL_TERM)
             level = MPMAX(level, buffer_level);
     }
     if (log->root->log_file)
-        level = MPMAX(level, MSGL_DEBUG);
+        level = MPMAX(level, lf_level);
     if (log->root->stats_file)
         level = MPMAX(level, MSGL_STATS);
     level = MPMIN(level, log->max_level);
@@ -466,7 +472,7 @@ static void write_msg_to_buffers(struct mp_log *log, int lev, bstr text)
         if (buffer_level == MP_LOG_BUFFER_MSGL_TERM)
             buffer_level = log->terminal_level;
         if (buffer_level == MP_LOG_BUFFER_MSGL_LOGFILE)
-            buffer_level = MPMAX(log->terminal_level, MSGL_DEBUG);
+            buffer_level = log->logfile_level;
         if (lev <= buffer_level && lev != MSGL_STATUS) {
             if (buffer->level == MP_LOG_BUFFER_MSGL_LOGFILE) {
                 // If the buffer is full, block until we can write again,
@@ -787,6 +793,74 @@ void mp_msg_init(struct mpv_global *global)
     global->log = log;
 }
 
+static bool is_plex_token_delim(unsigned char c)
+{
+    return c == '\0' || c == '&' || c == '\'' || c == '"' || c == ' ' ||
+           c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';' ||
+           c == ']' || c == '}' || c == ')';
+}
+
+static void write_redacted_log_line(FILE *f, double ts, char lvl,
+                                    const char *prefix, const char *text)
+{
+    if (!text)
+        text = "";
+    // Fast path: 99.9% of log lines contain no Plex auth token.
+    const char *hit = NULL;
+    for (const char *s = text; *s; s++) {
+        if ((s[0] == 'X' || s[0] == 'x') && s[1] == '-' &&
+            (s[2] == 'P' || s[2] == 'p') &&
+            strncasecmp(s, "X-Plex-Token", 12) == 0)
+        {
+            hit = s;
+            break;
+        }
+    }
+    if (!hit) {
+        fprintf(f, "[%8.3f][%c][%s] %s", ts, lvl, prefix, text);
+        return;
+    }
+
+    fprintf(f, "[%8.3f][%c][%s] ", ts, lvl, prefix);
+    const char *p = text;
+    while (*p) {
+        const char *m = NULL;
+        for (const char *s = p; *s; s++) {
+            if ((s[0] == 'X' || s[0] == 'x') && s[1] == '-' &&
+                (s[2] == 'P' || s[2] == 'p') &&
+                strncasecmp(s, "X-Plex-Token", 12) == 0)
+            {
+                m = s;
+                break;
+            }
+        }
+        if (!m) {
+            fputs(p, f);
+            break;
+        }
+        const char *q = m + 12;
+        if (*q == '"' || *q == '\'')
+            q++;
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (*q == '=' || *q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '"' || *q == '\'')
+                q++;
+            fwrite(p, 1, (size_t)(q - p), f);
+            const char *val_end = q;
+            while (!is_plex_token_delim((unsigned char)*val_end))
+                val_end++;
+            if (val_end > q)
+                fputs("[REDACTED]", f);
+            p = val_end;
+        } else {
+            fwrite(p, 1, (size_t)(m + 12 - p), f);
+            p = m + 12;
+        }
+    }
+}
+
 static MP_THREAD_VOID log_file_thread(void *p)
 {
     struct mp_log_root *root = p;
@@ -800,9 +874,8 @@ static MP_THREAD_VOID log_file_thread(void *p)
             mp_msg_log_buffer_read(root->log_file_buffer);
         if (e) {
             mp_mutex_unlock(&root->log_file_lock);
-            fprintf(root->log_file, "[%8.3f][%c][%s] %s",
-                    mp_time_sec(),
-                    mp_log_levels[e->level][0], e->prefix, e->text);
+            write_redacted_log_line(root->log_file, mp_time_sec(),
+                                    mp_log_levels[e->level][0], e->prefix, e->text);
             fflush(root->log_file);
             mp_mutex_lock(&root->log_file_lock);
             talloc_free(e);
@@ -926,8 +999,9 @@ void mp_msg_update_msglevels(struct mpv_global *global, struct MPOpts *opts)
                     // note: new messages while iterating are still flushed.
                     struct mp_log_buffer_entry *e;
                     while ((e = mp_msg_log_buffer_read(earlybuf))) {
-                        fprintf(root->log_file, "[%8.3f][%c][%s] %s", 0.0,
-                                mp_log_levels[e->level][0], e->prefix, e->text);
+                        write_redacted_log_line(root->log_file, 0.0,
+                                                mp_log_levels[e->level][0],
+                                                e->prefix, e->text);
                         talloc_free(e);
                     }
                     mp_msg_log_buffer_destroy(earlybuf);  // + remove from root

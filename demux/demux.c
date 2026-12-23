@@ -943,6 +943,20 @@ void demux_set_stream_absent(demuxer_t *demuxer, struct sh_stream *sh,
     mp_mutex_unlock(&in->lock);
 }
 
+static bool ds_keep_unselected_text_sub(struct demux_internal *in,
+                                        struct demux_stream *ds)
+{
+    if (!in->d_user->is_network || !in->d_user->seekable ||
+        ds->type != STREAM_SUB || !ds->sh || !ds->sh->codec ||
+        !ds->sh->codec->codec || ds->sh->attached_picture)
+        return false;
+    const char *c = ds->sh->codec->codec;
+    return strcmp(c, "subrip") == 0 || strcmp(c, "ass") == 0 ||
+           strcmp(c, "ssa") == 0 || strcmp(c, "webvtt") == 0 ||
+           strcmp(c, "mov_text") == 0 || strcmp(c, "text") == 0 ||
+           strcmp(c, "srt") == 0;
+}
+
 static void update_stream_selection_state(struct demux_internal *in,
                                           struct demux_stream *ds)
 {
@@ -957,10 +971,11 @@ static void update_stream_selection_state(struct demux_internal *in,
     // ranges, and also get rid of data that is not needed anymore (or
     // rather, which can't be kept consistent). This has to happen after we've
     // updated all the subtle state (like s->eager).
+    bool keep_sub = ds_keep_unselected_text_sub(in, ds);
     for (int n = 0; n < in->num_ranges; n++) {
         struct demux_cached_range *range = in->ranges[n];
 
-        if (!ds->selected)
+        if (!ds->selected && !keep_sub)
             clear_queue(range->streams[ds->index]);
 
         update_seek_ranges(range);
@@ -2175,7 +2190,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
 
     struct demux_queue *queue = ds->queue;
 
-    bool drop = !ds->selected || in->seeking || ds->sh->attached_picture;
+    bool keep_sub = ds_keep_unselected_text_sub(in, ds);
+    bool drop = (!ds->selected && !keep_sub) || in->seeking || ds->sh->attached_picture;
 
     if (!drop) {
         // If libavformat splits packets, some packets will have pos unset, so
@@ -2206,7 +2222,8 @@ static void add_packet_locked(struct sh_stream *stream, demux_packet_t *dp)
         return;
     }
 
-    record_packet(in, dp);
+    if (ds->selected)
+        record_packet(in, dp);
 
     if (in->cache && in->d_user->opts->disk_cache && !dp->is_wrapped_avframe) {
         int64_t pos = demux_cache_write(in->cache, dp);
@@ -4045,7 +4062,16 @@ static void execute_cache_seek(struct demux_internal *in,
         for (int n = 0; n < in->num_streams; n++) {
             struct demux_stream *ds = in->streams[n]->ds;
 
-            ds->refreshing = ds->selected;
+            // Only mark a stream as refreshing if its queue is non-empty AND
+            // (for sparse subtitle streams) actually overlaps in->seek_pts;
+            // otherwise add_packet_locked() would drop the first post-resume cue.
+            bool may_overlap = ds->queue->head != NULL &&
+                               (ds->type != STREAM_SUB ||
+                                (ds->queue->correct_dts &&
+                                 ds->queue->last_dts != MP_NOPTS_VALUE &&
+                                 ds->queue->last_dts >= in->seek_pts));
+            ds->refreshing = (ds->selected || ds_keep_unselected_text_sub(in, ds)) &&
+                             may_overlap;
         }
 
         MP_VERBOSE(in, "resuming demuxer to end of cached range\n");
@@ -4270,6 +4296,13 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
         }
     }
     avoid_refresh = avoid_refresh && !(in->after_seek && !in->after_seek_to_start);
+    // Nothing was read since the demuxer was positioned at the start, so the
+    // stream will return all packets from the start anyway. A seek to the
+    // start time can land after the first packet (e.g. MP3 with an encoder
+    // delay longer than one frame), which loses the decoder's start padding.
+    if (in->after_seek_to_start && ref_pts != MP_NOPTS_VALUE &&
+        ref_pts <= in->d_thread->start_time)
+        avoid_refresh = true;
     // Allow refresh seek for non-video streams, even if no packets have
     // ever been read yet or after seeking. This is necessary because:
     // - A-V sync targets may come from different demuxers, so enabling an external
@@ -4278,6 +4311,22 @@ static void refresh_track(struct demux_internal *in, struct sh_stream *stream,
     //   is sought to the end of cache after cache joining. Switching track immediately
     //   after this also causes the same problem.
     if (!in->after_seek || (ds->type != STREAM_VIDEO && !avoid_refresh)) {
+        // On network streams, tiny text subtitle tracks are retained in the
+        // active demuxer cache range while unselected; if ref_pts is already
+        // covered by current_range, serve directly from cache (0ms, zero wipe).
+        struct demux_cached_range *r = in->current_range;
+        if (ds_keep_unselected_text_sub(in, ds) && r &&
+            ref_pts != MP_NOPTS_VALUE &&
+            r->seek_start != MP_NOPTS_VALUE && r->seek_end != MP_NOPTS_VALUE &&
+            (r->is_bof || ref_pts >= r->seek_start) && ref_pts <= r->seek_end)
+        {
+            struct demux_packet *t = find_seek_target(ds->queue, ref_pts, 0);
+            ds->reader_head = t ? t : ds->queue->head;
+            wakeup_ds(ds);
+            MP_VERBOSE(in, "serving text sub track %d directly from network cache (pts=%f)\n",
+                       stream->index, ref_pts);
+            return;
+        }
         MP_VERBOSE(in, "refresh track %d (%s)\n", stream->index,
                    stream_type_name(ds->type));
         initiate_refresh_seek(in, ds, ref_pts);
@@ -4390,10 +4439,23 @@ bool demux_stream_is_selected(struct sh_stream *stream)
 {
     if (!stream)
         return false;
+    struct demux_internal *in = stream->ds->in;
     bool r = false;
-    mp_mutex_lock(&stream->ds->in->lock);
+    mp_mutex_lock(&in->lock);
     r = stream->ds->selected;
-    mp_mutex_unlock(&stream->ds->in->lock);
+    mp_mutex_unlock(&in->lock);
+    return r;
+}
+
+bool demux_stream_keep_packets(struct sh_stream *stream)
+{
+    if (!stream)
+        return false;
+    struct demux_internal *in = stream->ds->in;
+    bool r = false;
+    mp_mutex_lock(&in->lock);
+    r = stream->ds->selected || ds_keep_unselected_text_sub(in, stream->ds);
+    mp_mutex_unlock(&in->lock);
     return r;
 }
 
@@ -4622,7 +4684,7 @@ static void dump_cache(struct demux_internal *in, double start, double end)
             struct demux_queue *q = r->streams[i];
             struct demux_stream *ds = q->ds;
 
-            ds->dump_pos = find_seek_target(q, pts, flags);
+            ds->dump_pos = ds->selected ? find_seek_target(q, pts, flags) : NULL;
         }
 
         // We need to reinterleave the separate streams somehow, which makes

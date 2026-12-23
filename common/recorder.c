@@ -108,7 +108,11 @@ static int add_stream(struct mp_recorder *priv, struct sh_stream *sh)
     // DTS, the result will probably be broken. FFmpeg provides nothing better
     // yet (unless you demux with libavformat, which contains tons of hacks
     // that try to determine a PTS).
-    if (!sh->codec->lav_codecpar)
+    // demux_mkv (and demux_lavf with skipinfo) populate lav_codecpar without
+    // probing video_delay, leaving it at 0 and breaking muxing of B-frame
+    // streams that lack DTS.
+    if (!sh->codec->lav_codecpar ||
+        (av_type == AVMEDIA_TYPE_VIDEO && avp->video_delay <= 0))
         avp->video_delay = 16;
 
     if (avp->codec_id == AV_CODEC_ID_NONE)
