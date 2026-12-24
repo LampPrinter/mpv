@@ -74,9 +74,16 @@ bool mppl_video_render_frame(struct mppl_video *p, struct vo_frame *frame,
                              const struct pl_swapchain_frame *swframe, int fb_depth,
                              const struct pl_color_space *hint,
                              struct mp_image_params *target_params);
+bool mppl_video_refresh_pending_osd(struct mppl_video *p, struct vo_frame *frame,
+                                    const struct pl_swapchain_frame *swframe, int fb_depth,
+                                    const struct pl_color_space *hint,
+                                    struct mp_image_params *target_params);
 bool mppl_video_get_hdr_metadata(struct mppl_video *p, struct pl_hdr_metadata *out);
 enum pl_color_levels mppl_video_get_output_levels(struct mppl_video *p);
 void mppl_video_set_paused(struct mppl_video *p, bool paused);
+void mppl_video_set_live_resize(struct mppl_video *p, bool live_resize);
+void mppl_video_set_fs_animating(struct mppl_video *p, bool fs_animating);
+void mppl_video_set_scrub_active(struct mppl_video *p, bool scrub_active);
 bool mppl_video_showing_interpolated_frame(struct mppl_video *p);
 void mppl_video_reset(struct mppl_video *p);
 void mppl_video_flush(struct mppl_video *p);
