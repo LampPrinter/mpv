@@ -109,6 +109,10 @@ struct sub_bitmap_list {
     // and you cannot index items[] with render_index.
     struct sub_bitmaps **items;
     int num_items;
+
+    // True when OSD_DRAW_SKIP_FROZEN_SUBS skipped rendering subtitle objects
+    // during an in-flight seek so callers can preserve existing sub overlays.
+    bool subs_frozen;
 };
 
 struct sub_bitmap_copy_cache;
@@ -210,6 +214,8 @@ bool osd_get_render_subs_in_filter(struct osd_state *osd);
 void osd_set_render_subs_in_filter(struct osd_state *osd, bool s);
 void osd_set_force_video_pts(struct osd_state *osd, double video_pts);
 double osd_get_force_video_pts(struct osd_state *osd);
+void osd_set_subs_frozen(struct osd_state *osd, bool frozen);
+bool osd_get_subs_frozen(struct osd_state *osd);
 
 struct osd_progbar_state {
     int type;           // <0: disabled, 1-255: symbol, else: no symbol
@@ -222,9 +228,10 @@ void osd_set_progbar(struct osd_state *osd, struct osd_progbar_state *s);
 void osd_set_bitmaps(struct osd_state *osd, int type, struct sub_bitmaps *imgs);
 
 enum mp_osd_draw_flags {
-    OSD_DRAW_SUB_FILTER = (1 << 0),
-    OSD_DRAW_SUB_ONLY   = (1 << 1),
-    OSD_DRAW_OSD_ONLY   = (1 << 2),
+    OSD_DRAW_SUB_FILTER       = (1 << 0),
+    OSD_DRAW_SUB_ONLY         = (1 << 1),
+    OSD_DRAW_OSD_ONLY         = (1 << 2),
+    OSD_DRAW_SKIP_FROZEN_SUBS = (1 << 3),
 };
 
 void osd_draw(struct osd_state *osd, struct mp_osd_res res,

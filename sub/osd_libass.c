@@ -63,6 +63,9 @@ static void create_ass_renderer(struct osd_state *osd, struct ass_state *ass)
 
 static void destroy_ass_renderer(struct ass_state *ass)
 {
+    ass->cached_img = NULL;
+    ass->cached_img_valid = false;
+    ass->had_images = false;
     if (ass->track)
         ass_free_track(ass->track);
     ass->track = NULL;
@@ -90,6 +93,7 @@ void osd_destroy_backend(struct osd_state *osd)
         for (int i = 0; i < obj->num_externals; i++)
             destroy_external(obj->externals[i]);
         obj->num_externals = 0;
+        TA_FREEP(&obj->copy_cache);
     }
 }
 
@@ -98,6 +102,9 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
     ASS_Track *track = ass->track;
     int old_res_x = track->PlayResX;
     int old_res_y = track->PlayResY;
+    bool vo_res_changed = (ass->vo_res.w != vo_res->w ||
+                           ass->vo_res.h != vo_res->h ||
+                           ass->vo_res.display_par != vo_res->display_par);
 
     ass->vo_res = *vo_res;
 
@@ -107,6 +114,11 @@ static void update_playres(struct ass_state *ass, struct mp_osd_res *vo_res)
 
     track->PlayResY = ass->res_y ? ass->res_y : MP_ASS_FONT_PLAYRESY;
     track->PlayResX = ass->res_x ? ass->res_x : track->PlayResY * aspect;
+
+    if (vo_res_changed || old_res_x != track->PlayResX || old_res_y != track->PlayResY) {
+        ass->cached_img = NULL;
+        ass->cached_img_valid = false;
+    }
 
     // Force libass to clear its internal cache - it doesn't check for
     // PlayRes changes itself.
@@ -189,6 +201,8 @@ static ASS_Event *add_osd_ass_event(ASS_Track *track, const char *style,
 
 static void clear_ass(struct ass_state *ass)
 {
+    ass->cached_img = NULL;
+    ass->cached_img_valid = false;
     if (ass->track)
         ass_flush_events(ass->track);
 }
@@ -668,13 +682,33 @@ static void append_ass(struct ass_state *ass, struct mp_osd_res *res,
         return;
     }
 
+    bool res_same = (ass->vo_res.w == res->w &&
+                     ass->vo_res.h == res->h &&
+                     ass->vo_res.display_par == res->display_par);
+
+    if (ass->cached_img_valid && res_same && !ass->changed) {
+        *img_list = ass->cached_img;
+        return;
+    }
+
     update_playres(ass, res);
 
     ass_set_frame_size(ass->render, res->w, res->h);
     ass_set_pixel_aspect(ass->render, res->display_par);
 
-    int ass_changed;
-    *img_list = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
+    // libass reports a change for every render of a track without events,
+    // which is really changed only if previously there were images.
+    // Track prev_had so images -> empty -> identical images still flags changed.
+    bool prev_had = ass->had_images;
+    int ass_changed = prev_had;
+    *img_list = NULL;
+    if (ass->track->n_events)
+        *img_list = ass_render_frame(ass->render, ass->track, 0, &ass_changed);
+    ass->had_images = *img_list != NULL;
+    if (ass->had_images != prev_had)
+        ass_changed = 1;
+    ass->cached_img = *img_list;
+    ass->cached_img_valid = true;
 
     ass->changed |= ass_changed;
 

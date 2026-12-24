@@ -27,7 +27,10 @@ struct ass_state {
     struct ass_library *library;
     int res_x, res_y;
     bool changed;
+    bool had_images;
     struct mp_osd_res vo_res; // last known value
+    struct ass_image *cached_img;
+    bool cached_img_valid;
 };
 
 struct osd_object {
@@ -74,6 +77,7 @@ struct osd_state {
 
     bool render_subs_in_filter;
     _Atomic double force_video_pts;
+    _Atomic bool subs_frozen;
 
     bool want_redraw;
     bool want_redraw_notification;

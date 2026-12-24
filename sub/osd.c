@@ -258,6 +258,27 @@ double osd_get_force_video_pts(struct osd_state *osd)
     return atomic_load(&osd->force_video_pts);
 }
 
+void osd_set_subs_frozen(struct osd_state *osd, bool frozen)
+{
+    if (!osd)
+        return;
+    if (frozen) {
+        // Serialize with any in-flight osd_render() before the caller resets
+        // subtitle decoders so VO redraws never sample cleared post-seek state
+        // onto a retained pre-seek video frame.
+        mp_mutex_lock(&osd->lock);
+        atomic_store(&osd->subs_frozen, true);
+        mp_mutex_unlock(&osd->lock);
+    } else {
+        atomic_store(&osd->subs_frozen, false);
+    }
+}
+
+bool osd_get_subs_frozen(struct osd_state *osd)
+{
+    return osd && atomic_load(&osd->subs_frozen);
+}
+
 void osd_set_progbar(struct osd_state *osd, struct osd_progbar_state *s)
 {
     mp_mutex_lock(&osd->lock);
@@ -382,12 +403,24 @@ struct sub_bitmap_list *osd_render(struct osd_state *osd, struct mp_osd_res res,
     if (draw_flags & OSD_DRAW_SUB_FILTER)
         draw_flags |= OSD_DRAW_SUB_ONLY;
 
+    bool freeze_subs = (draw_flags & OSD_DRAW_SKIP_FROZEN_SUBS) &&
+                       atomic_load(&osd->subs_frozen) &&
+                       force_video_pts == MP_NOPTS_VALUE;
+    if (freeze_subs && (draw_flags & OSD_DRAW_SUB_ONLY)) {
+        mp_mutex_unlock(&osd->lock);
+        talloc_free(list);
+        return NULL;
+    }
+    list->subs_frozen = freeze_subs && !(draw_flags & OSD_DRAW_OSD_ONLY);
+
     for (int n = 0; n < MAX_OSD_PARTS; n++) {
         struct osd_object *obj = osd->objs[n];
 
         // Object is drawn into the video frame itself; don't draw twice
         if (osd->render_subs_in_filter && obj->is_sub &&
             !(draw_flags & OSD_DRAW_SUB_FILTER))
+            continue;
+        if (freeze_subs && obj->is_sub)
             continue;
         if ((draw_flags & OSD_DRAW_SUB_ONLY) && !obj->is_sub)
             continue;
