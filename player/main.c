@@ -284,6 +284,18 @@ struct MPContext *mp_create(void)
         .thread_pool = mp_thread_pool_create(mpctx, 0, 1, 30),
         .stop_play = PT_NEXT_ENTRY,
         .play_dir = 1,
+        .scrub_chase = true,
+        .hrseek_chase_last_pts = MP_NOPTS_VALUE,
+        .hrseek_decode_pts = MP_NOPTS_VALUE,
+        .hrseek_gop_start_pts = MP_NOPTS_VALUE,
+        .hrseek_prev_shown_pts = MP_NOPTS_VALUE,
+        .scrub_chase_base_pts = MP_NOPTS_VALUE,
+        .scrub_last_target_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_seek_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_end_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_first_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_last_pts = MP_NOPTS_VALUE,
+        .scrub_prefetch_failed_pts = MP_NOPTS_VALUE,
     };
 
     mp_mutex_init(&mpctx->abort_lock);

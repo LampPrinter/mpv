@@ -180,6 +180,18 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
         if (mpctx->video_out)
             vo_set_paused(mpctx->video_out, internal_paused);
 
+        if (!internal_paused && mpctx->scrub_mode) {
+            mp_set_scrub_mode(mpctx, false);
+        } else if (mpctx->scrub_mode && mpctx->vo_chain && mpctx->vo_chain->track &&
+                   mpctx->vo_chain->track->dec)
+        {
+            bool dec_scrub = internal_paused && !mpctx->hrseek_active &&
+                             !mpctx->scrub_prefetch_active;
+            mpctx->scrub_dec_keyframe_only = dec_scrub;
+            mp_decoder_wrapper_control(mpctx->vo_chain->track->dec,
+                                       VDCTRL_SET_SCRUB_MODE, &dec_scrub);
+        }
+
         mpctx->osd_function = 0;
         mpctx->osd_force_update = true;
 
@@ -190,6 +202,12 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
             mpctx->time_frame -= get_relative_time(mpctx);
         } else {
             (void)get_relative_time(mpctx); // ignore time that passed during pause
+            if (mpctx->speed_change_while_paused) {
+                mpctx->speed_change_while_paused = false;
+                if (mpctx->ao_chain &&
+                    fabs(mpctx->audio_speed - mpctx->paused_audio_speed) > 1e-4)
+                    issue_refresh_seek(mpctx, MPSEEK_EXACT);
+            }
         }
     }
 
@@ -201,6 +219,60 @@ void set_pause_state(struct MPContext *mpctx, bool user_pause)
 void update_internal_pause_state(struct MPContext *mpctx)
 {
     set_pause_state(mpctx, mpctx->opts->pause);
+}
+
+void mp_set_scrub_mode(struct MPContext *mpctx, bool active)
+{
+    if (mpctx->scrub_mode == active)
+        return;
+
+    mpctx->scrub_mode = active;
+
+    if (mpctx->video_out)
+        vo_set_scrub_active(mpctx->video_out, active);
+
+    // Yield filter-graph decoding every ~6ms during interactive scrubbing so
+    // cplayer keeps processing 120Hz OSD/seekbar-knob updates during hr-seek.
+    if (mpctx->filter_root)
+        mp_filter_graph_set_max_run_time(mpctx->filter_root, active ? 0.006 : 0.1);
+
+    if (mpctx->vo_chain && mpctx->vo_chain->track && mpctx->vo_chain->track->dec) {
+        bool dec_scrub = active && mpctx->paused && !mpctx->hrseek_active &&
+                         !mpctx->scrub_prefetch_active;
+        mpctx->scrub_dec_keyframe_only = dec_scrub;
+        mp_decoder_wrapper_control(mpctx->vo_chain->track->dec,
+                                   VDCTRL_SET_SCRUB_MODE, &dec_scrub);
+    } else if (!active) {
+        mpctx->scrub_dec_keyframe_only = false;
+    }
+
+    if (!active) {
+        bool need_resync = mpctx->scrub_cache_displayed || mpctx->scrub_prefetch_active;
+        double resync_pts = mpctx->video_pts;
+        if (mpctx->scrub_last_target_pts != MP_NOPTS_VALUE &&
+            (resync_pts == MP_NOPTS_VALUE ||
+             fabs(mpctx->scrub_last_target_pts - resync_pts) <= 0.5))
+            resync_pts = mpctx->scrub_last_target_pts;
+        if (mpctx->scrub_chase_base_pts != MP_NOPTS_VALUE) {
+            if (resync_pts != MP_NOPTS_VALUE &&
+                fabs(resync_pts - mpctx->scrub_chase_base_pts) > 20.0)
+                need_resync = true;
+            mpctx->scrub_chase_base_pts = MP_NOPTS_VALUE;
+            redraw_subs(mpctx);
+        }
+        mp_scrub_cache_clear(mpctx);
+        if (need_resync && !mpctx->stop_play && mpctx->playback_initialized &&
+            mpctx->demuxer && !mpctx->seek.type && !mpctx->hrseek_active &&
+            resync_pts != MP_NOPTS_VALUE)
+        {
+            queue_seek(mpctx, MPSEEK_ABSOLUTE, resync_pts, MPSEEK_EXACT, 0);
+        } else if (mpctx->ao_chain && mpctx->audio_status == STATUS_SYNCING) {
+            mpctx->restart_complete = false;
+            mp_wakeup_core(mpctx);
+        }
+    }
+
+    mp_notify_property(mpctx, "scrub-mode");
 }
 
 void update_screensaver_state(struct MPContext *mpctx)
@@ -243,6 +315,9 @@ void reset_playback_state(struct MPContext *mpctx)
 {
     mp_filter_reset(mpctx->filter_root);
 
+    if (mpctx->playback_initialized && mpctx->vo_chain && !mpctx->vo_chain->is_sparse)
+        osd_set_subs_frozen(mpctx->osd, true);
+
     reset_video_state(mpctx);
     reset_audio_state(mpctx);
     reset_subtitle_state(mpctx);
@@ -266,6 +341,22 @@ void reset_playback_state(struct MPContext *mpctx)
     mpctx->hrseek_active = false;
     mpctx->hrseek_lastframe = false;
     mpctx->hrseek_backstep = false;
+    mpctx->hrseek_chase_shown = false;
+    mpctx->hrseek_chase_last_ns = 0;
+    mpctx->hrseek_chase_last_pts = MP_NOPTS_VALUE;
+    mpctx->hrseek_decode_pts = MP_NOPTS_VALUE;
+    mpctx->hrseek_gop_start_pts = MP_NOPTS_VALUE;
+    mpctx->hrseek_prev_shown_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_active = false;
+    mpctx->scrub_prefetch_seek_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_end_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_first_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_prefetch_last_pts = MP_NOPTS_VALUE;
+    mpctx->scrub_cache_displayed = false;
+    mp_image_unrefp(&mpctx->scrub_cache_pending_img);
+    if (!mpctx->scrub_mode || mpctx->play_dir <= 0)
+        mp_scrub_cache_clear(mpctx);
+    mpctx->speed_change_while_paused = false;
     mpctx->current_seek = (struct seek_params){0};
     mpctx->playback_pts = MP_NOPTS_VALUE;
     mpctx->step_frames = 0;
@@ -379,13 +470,285 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
 
     demux_flags |= SEEK_BLOCK;
 
+    // Bidirectional scrub-chase fast paths while interactively scrubbing a local
+    // or cached network stream while paused:
+    //   1. Instant scrub_cache hit (0ms, zero flush — forward & backward)
+    //   2. Promote in-flight background previous-GOP prefetch to foreground hr-seek
+    //   3. Zero-flush in-place backward hrseek_pts reduction (before decoder passes target)
+    //   4. Zero-flush same-GOP / continuous forward hrseek_pts chase update
+    bool seek_pts_cached = false;
+    if (mpctx->demuxer) {
+        if (!mpctx->demuxer->is_network) {
+            seek_pts_cached = true;
+        } else if (seek_pts != MP_NOPTS_VALUE) {
+            struct demux_reader_state rs;
+            demux_get_reader_state(mpctx->demuxer, &rs);
+            for (int i = 0; i < rs.num_seek_ranges; i++) {
+                if (seek_pts >= rs.seek_ranges[i].start &&
+                    seek_pts <= rs.seek_ranges[i].end)
+                {
+                    seek_pts_cached = true;
+                    break;
+                }
+            }
+        }
+    }
+    bool scrub_fast_eligible =
+        mpctx->scrub_mode && mpctx->scrub_chase && mpctx->paused &&
+        hr_seek && !hr_seek_very_exact && play_dir > 0 && mpctx->play_dir > 0 &&
+        seek.type != MPSEEK_FRAMESTEP && seek_pts != MP_NOPTS_VALUE &&
+        !(demux_flags & SEEK_FACTOR) && seek_pts_cached &&
+        mpctx->vo_chain && !mpctx->vo_chain->is_sparse &&
+        mpctx->vo_chain->track && mpctx->vo_chain->track->dec &&
+        (!mpctx->ao_chain || mpctx->audio_status <= STATUS_SYNCING);
+
+    if (scrub_fast_eligible) {
+        double prev_ref = (mpctx->scrub_last_target_pts != MP_NOPTS_VALUE)
+                          ? mpctx->scrub_last_target_pts
+                          : ((mpctx->video_pts != MP_NOPTS_VALUE)
+                             ? mpctx->video_pts : current_time);
+        if (prev_ref != MP_NOPTS_VALUE && fabs(seek_pts - prev_ref) > 0.005)
+            mpctx->scrub_dir = (seek_pts > prev_ref) ? 1 : -1;
+        mpctx->scrub_last_target_pts = seek_pts;
+
+        // 1. Instant bidirectional decoded-frame cache hit
+        struct scrub_cache_entry *hit = mp_scrub_cache_lookup(mpctx, seek_pts);
+        if (hit) {
+            mp_scrub_present_cached_frame(mpctx, hit->img);
+            if (mpctx->hrseek_active) {
+                if (mpctx->hrseek_gop_start_pts != MP_NOPTS_VALUE &&
+                    mpctx->hrseek_decode_pts != MP_NOPTS_VALUE &&
+                    mpctx->hrseek_decode_pts >= mpctx->hrseek_gop_start_pts)
+                {
+                    mp_scrub_cache_add_span(mpctx, mpctx->hrseek_gop_start_pts,
+                                            mpctx->hrseek_decode_pts);
+                }
+                mpctx->hrseek_active = false;
+                mpctx->hrseek_backstep = false;
+                mpctx->hrseek_lastframe = false;
+                for (int n = 0; n < mpctx->num_next_frames; n++)
+                    mp_image_unrefp(&mpctx->next_frames[n]);
+                mpctx->num_next_frames = 0;
+                mp_image_unrefp(&mpctx->saved_frame);
+                vo_bump_frame_id(mpctx->video_out);
+            }
+            mpctx->video_status = STATUS_PLAYING;
+            mpctx->video_pts = hit->pts;
+            mpctx->video_pts_unrounded = hit->pts;
+            mpctx->playback_pts = hit->pts;
+            mpctx->last_seek_pts = seek_pts;
+            mpctx->scrub_cache_displayed = true;
+            mpctx->restart_complete = true;
+            mpctx->current_seek = (struct seek_params){0};
+            if (mpctx->osd)
+                osd_set_subs_frozen(mpctx->osd, false);
+            redraw_subs(mpctx);
+            mp_scrub_maybe_start_prefetch(mpctx, seek_pts);
+            mp_notify(mpctx, MPV_EVENT_SEEK, NULL);
+            mp_notify(mpctx, MPV_EVENT_PLAYBACK_RESTART, NULL);
+            mp_notify(mpctx, MPV_EVENT_TICK, NULL);
+            update_ab_loop_clip(mpctx);
+            mp_wakeup_core(mpctx);
+            return;
+        }
+
+        // 2. Promote in-flight background previous-GOP prefetch into foreground hr-seek
+        if (mpctx->scrub_prefetch_active) {
+            bool in_prefetch_gop = false;
+            if (mpctx->scrub_prefetch_first_pts != MP_NOPTS_VALUE) {
+                in_prefetch_gop =
+                    seek_pts >= mpctx->scrub_prefetch_first_pts - 0.02 &&
+                    seek_pts <= mpctx->scrub_prefetch_end_pts + 0.15 &&
+                    (mpctx->scrub_prefetch_last_pts == MP_NOPTS_VALUE ||
+                     seek_pts > mpctx->scrub_prefetch_last_pts - 0.02);
+            } else if (mpctx->scrub_prefetch_seek_pts != MP_NOPTS_VALUE) {
+                in_prefetch_gop =
+                    seek_pts >= mpctx->scrub_prefetch_seek_pts &&
+                    seek_pts <= mpctx->scrub_prefetch_end_pts + 0.15;
+            }
+            if (in_prefetch_gop) {
+                mpctx->scrub_prefetch_active = false;
+                for (int n = 0; n < mpctx->num_next_frames; n++)
+                    mp_image_unrefp(&mpctx->next_frames[n]);
+                mpctx->num_next_frames = 0;
+                mp_image_unrefp(&mpctx->saved_frame);
+                vo_bump_frame_id(mpctx->video_out);
+                mpctx->hrseek_gop_start_pts = mpctx->scrub_prefetch_first_pts;
+                mpctx->hrseek_decode_pts = mpctx->scrub_prefetch_last_pts;
+                mpctx->hrseek_prev_shown_pts = mpctx->video_pts;
+                mpctx->video_status = STATUS_SYNCING;
+                mpctx->hrseek_active = true;
+                mpctx->hrseek_backstep = false;
+                mpctx->hrseek_lastframe = false;
+                mpctx->restart_complete = false;
+                mpctx->hrseek_chase_shown = false;
+                mpctx->hrseek_chase_last_ns = 0;
+                mpctx->hrseek_chase_last_pts = MP_NOPTS_VALUE;
+                mpctx->hrseek_pts = seek_pts;
+                mpctx->last_seek_pts = seek_pts;
+                mpctx->start_timestamp = mp_time_sec();
+                mpctx->scrub_cache_displayed = false;
+                if (opts->hr_seek_framedrop) {
+                    mp_decoder_wrapper_set_start_pts(mpctx->vo_chain->track->dec,
+                                                     mpctx->hrseek_pts);
+                }
+                if (mpctx->playback_initialized && mpctx->vo_chain &&
+                    !mpctx->vo_chain->is_sparse)
+                    osd_set_subs_frozen(mpctx->osd, true);
+                redraw_subs(mpctx);
+                mp_wakeup_core(mpctx);
+                mp_notify(mpctx, MPV_EVENT_SEEK, NULL);
+                mp_notify(mpctx, MPV_EVENT_TICK, NULL);
+                update_ab_loop_clip(mpctx);
+                mpctx->current_seek = seek;
+                MP_VERBOSE(mpctx, "scrub-prefetch promoted to hr-seek @ %.3f (head=%.3f)\n",
+                           seek_pts, mpctx->hrseek_decode_pts);
+                return;
+            }
+        }
+
+        // 3. Zero-flush in-place backward hrseek_pts reduction while decoding current GOP
+        if (mpctx->hrseek_active && !mpctx->hrseek_backstep &&
+            !mpctx->hrseek_lastframe && seek_pts < mpctx->hrseek_pts - 0.005 &&
+            mpctx->hrseek_decode_pts != MP_NOPTS_VALUE &&
+            seek_pts > mpctx->hrseek_decode_pts + 0.005 &&
+            (mpctx->hrseek_gop_start_pts == MP_NOPTS_VALUE ||
+             seek_pts >= mpctx->hrseek_gop_start_pts))
+        {
+            mpctx->hrseek_pts = seek_pts;
+            mpctx->last_seek_pts = seek_pts;
+            mpctx->start_timestamp = mp_time_sec();
+            if (opts->hr_seek_framedrop) {
+                mp_decoder_wrapper_set_start_pts(mpctx->vo_chain->track->dec,
+                                                 mpctx->hrseek_pts);
+            }
+            if (mpctx->playback_initialized && mpctx->vo_chain &&
+                !mpctx->vo_chain->is_sparse)
+                osd_set_subs_frozen(mpctx->osd, true);
+            redraw_subs(mpctx);
+            mp_wakeup_core(mpctx);
+            mp_notify(mpctx, MPV_EVENT_SEEK, NULL);
+            mp_notify(mpctx, MPV_EVENT_TICK, NULL);
+            update_ab_loop_clip(mpctx);
+            mpctx->current_seek = seek;
+            return;
+        }
+
+        // 4. Zero-flush forward chase update
+        if (mpctx->scrub_chase_base_pts != MP_NOPTS_VALUE &&
+            (seek_pts - mpctx->scrub_chase_base_pts) <= 120.0)
+        {
+            bool in_flight = mpctx->hrseek_active && !mpctx->hrseek_backstep &&
+                             !mpctx->scrub_dec_keyframe_only;
+            bool landed = !mpctx->hrseek_active && !mpctx->scrub_cache_displayed &&
+                          !mpctx->scrub_prefetch_active &&
+                          !mpctx->scrub_dec_keyframe_only &&
+                          mpctx->video_status >= STATUS_READY &&
+                          mpctx->video_pts != MP_NOPTS_VALUE;
+            double head_pts = MP_NOPTS_VALUE;
+            double max_step = 0.0;
+            bool dec_head_ok = true;
+            if (in_flight) {
+                double dec_head = (mpctx->hrseek_decode_pts != MP_NOPTS_VALUE)
+                                  ? mpctx->hrseek_decode_pts
+                                  : ((mpctx->hrseek_chase_last_pts != MP_NOPTS_VALUE)
+                                     ? mpctx->hrseek_chase_last_pts : mpctx->hrseek_pts);
+                head_pts = MPMAX(dec_head, mpctx->hrseek_pts);
+                max_step = 3.0;
+                if (dec_head != MP_NOPTS_VALUE && (seek_pts - dec_head) > 8.0)
+                    dec_head_ok = false;
+            } else if (landed) {
+                head_pts = mpctx->video_pts;
+                max_step = 2.0;
+            }
+            if (dec_head_ok && head_pts != MP_NOPTS_VALUE &&
+                seek_pts > head_pts + 0.005 && (seek_pts - head_pts) <= max_step)
+            {
+                if (landed) {
+                    for (int n = 0; n < mpctx->num_next_frames; n++)
+                        mp_image_unrefp(&mpctx->next_frames[n]);
+                    mpctx->num_next_frames = 0;
+                    mp_image_unrefp(&mpctx->saved_frame);
+                    vo_bump_frame_id(mpctx->video_out);
+                    mpctx->video_status = STATUS_SYNCING;
+                    mpctx->hrseek_active = true;
+                    mpctx->hrseek_backstep = false;
+                    mpctx->hrseek_lastframe = false;
+                    mpctx->restart_complete = false;
+                    mpctx->hrseek_chase_shown = true;
+                    mpctx->hrseek_chase_last_ns = mp_time_ns();
+                    mpctx->hrseek_chase_last_pts = head_pts;
+                    mpctx->hrseek_decode_pts = head_pts;
+                    mpctx->hrseek_gop_start_pts = head_pts;
+                    mpctx->hrseek_prev_shown_pts = head_pts;
+                }
+                mpctx->hrseek_pts = seek_pts;
+                mpctx->last_seek_pts = seek_pts;
+                mpctx->start_timestamp = mp_time_sec();
+                if (opts->hr_seek_framedrop) {
+                    mp_decoder_wrapper_set_start_pts(mpctx->vo_chain->track->dec,
+                                                     mpctx->hrseek_pts);
+                }
+                if (mpctx->playback_initialized && mpctx->vo_chain &&
+                    !mpctx->vo_chain->is_sparse)
+                    osd_set_subs_frozen(mpctx->osd, true);
+                redraw_subs(mpctx);
+                mp_wakeup_core(mpctx);
+                mp_notify(mpctx, MPV_EVENT_SEEK, NULL);
+                mp_notify(mpctx, MPV_EVENT_TICK, NULL);
+                update_ab_loop_clip(mpctx);
+                mpctx->current_seek = seek;
+                return;
+            }
+        }
+    }
+
+    // Preserve any decoded frames from an interrupted prefetch or hr-seek, and
+    // show a monotonic backward keyframe progress preview on rapid multi-GOP flicks.
+    if (mpctx->scrub_prefetch_active) {
+        if (mpctx->scrub_prefetch_first_pts != MP_NOPTS_VALUE &&
+            mpctx->scrub_prefetch_last_pts >= mpctx->scrub_prefetch_first_pts)
+        {
+            mp_scrub_cache_add_span(mpctx, mpctx->scrub_prefetch_first_pts,
+                                    mpctx->scrub_prefetch_last_pts);
+        }
+        mpctx->scrub_prefetch_active = false;
+    }
+    double prev_shown = (mpctx->video_pts != MP_NOPTS_VALUE)
+                        ? mpctx->video_pts : mpctx->hrseek_prev_shown_pts;
+    struct mp_image *progress_kf = NULL;
+    if (mpctx->hrseek_active &&
+        mpctx->hrseek_gop_start_pts != MP_NOPTS_VALUE &&
+        mpctx->hrseek_decode_pts != MP_NOPTS_VALUE &&
+        mpctx->hrseek_decode_pts >= mpctx->hrseek_gop_start_pts)
+    {
+        mp_scrub_cache_add_span(mpctx, mpctx->hrseek_gop_start_pts,
+                                mpctx->hrseek_decode_pts);
+        if (scrub_fast_eligible && !mpctx->hrseek_chase_shown &&
+            seek_pts < mpctx->hrseek_gop_start_pts &&
+            prev_shown != MP_NOPTS_VALUE &&
+            mpctx->hrseek_gop_start_pts < prev_shown - 0.05)
+        {
+            struct scrub_cache_entry *kf =
+                mp_scrub_cache_lookup(mpctx, mpctx->hrseek_gop_start_pts);
+            if (kf && kf->img) {
+                progress_kf = mp_image_new_ref(kf->img);
+                prev_shown = kf->pts;
+            }
+        }
+    }
+
     if (!demux_seek(mpctx->demuxer, demux_pts, demux_flags)) {
+        talloc_free(progress_kf);
         if (!mpctx->demuxer->seekable) {
             MP_ERR(mpctx, "Cannot seek in this stream.\n");
             MP_ERR(mpctx, "You can force it with '--force-seekable=yes'.\n");
         }
         return;
     }
+
+    mpctx->scrub_chase_base_pts = (mpctx->scrub_mode && hr_seek && seek_pts != MP_NOPTS_VALUE)
+                                  ? seek_pts : MP_NOPTS_VALUE;
 
     mpctx->play_dir = play_dir;
 
@@ -406,7 +769,19 @@ static void mp_seek(MPContext *mpctx, struct seek_params seek)
     if (!(seek.flags & MPSEEK_FLAG_NOFLUSH))
         clear_audio_output_buffers(mpctx);
 
+    if (mpctx->vo_chain && mpctx->vo_chain->track && mpctx->vo_chain->track->dec) {
+        bool dec_scrub = mpctx->scrub_mode && mpctx->paused && !hr_seek;
+        mpctx->scrub_dec_keyframe_only = dec_scrub;
+        mp_decoder_wrapper_control(mpctx->vo_chain->track->dec,
+                                   VDCTRL_SET_SCRUB_MODE, &dec_scrub);
+    }
+
     reset_playback_state(mpctx);
+    mpctx->hrseek_prev_shown_pts = prev_shown;
+    if (progress_kf) {
+        mp_scrub_present_cached_frame(mpctx, progress_kf);
+        talloc_free(progress_kf);
+    }
 
     demux_block_reading(mpctx->demuxer, false);
     for (int t = 0; t < mpctx->num_tracks; t++) {
@@ -508,7 +883,33 @@ void execute_queued_seek(struct MPContext *mpctx)
         // If the user seeks continuously (keeps arrow key down) try to finish
         // showing a frame from one location before doing another seek (instead
         // of never updating the screen).
-        if ((mpctx->seek.flags & MPSEEK_FLAG_DELAY) &&
+        bool bypass_delay = mpctx->scrub_mode && mpctx->paused && !queued_hr_seek;
+        if (mpctx->scrub_mode && mpctx->scrub_chase && mpctx->paused &&
+            mpctx->play_dir > 0 && queued_hr_seek)
+        {
+            double target_pts = MP_NOPTS_VALUE;
+            if (mpctx->seek.type == MPSEEK_ABSOLUTE) {
+                target_pts = mpctx->seek.amount;
+            } else if (mpctx->seek.type == MPSEEK_RELATIVE) {
+                double cur = get_playback_time(mpctx);
+                if (cur != MP_NOPTS_VALUE)
+                    target_pts = cur + mpctx->seek.amount;
+            } else if (mpctx->seek.type == MPSEEK_FACTOR) {
+                double len = get_time_length(mpctx);
+                if (len >= 0)
+                    target_pts = mpctx->seek.amount * len;
+            }
+            bool chase_update = target_pts != MP_NOPTS_VALUE &&
+                (mp_scrub_cache_has_hit(mpctx, target_pts) ||
+                 (mpctx->hrseek_active &&
+                  (target_pts > mpctx->hrseek_pts ||
+                   (mpctx->hrseek_decode_pts != MP_NOPTS_VALUE &&
+                    target_pts > mpctx->hrseek_decode_pts + 0.005))));
+            if (chase_update || mpctx->hrseek_chase_shown ||
+                mp_time_sec() - mpctx->start_timestamp >= 0.016)
+                bypass_delay = true;
+        }
+        if (!bypass_delay && (mpctx->seek.flags & MPSEEK_FLAG_DELAY) &&
             mp_time_sec() - mpctx->start_timestamp < 0.3)
         {
             // Wait until a video frame is available and has been shown.
@@ -681,15 +1082,23 @@ static void handle_osd_redraw(struct MPContext *mpctx)
         return;
     // If we're playing normally, let OSD be redrawn naturally as part of
     // video display.
-    if (!mpctx->paused) {
+    if (!mpctx->paused && mpctx->display_sync_active) {
         if (mpctx->sleeptime < 0.1 && mpctx->video_status == STATUS_PLAYING)
             return;
     }
-    // Don't redraw immediately during a seek (makes it significantly slower).
+    // Don't redraw immediately during file loads or when no frame is retained.
+    // Once playback is initialized with a retained frame, vo_redraw() is async
+    // on the VO thread and composites onto libplacebo's cached video frame
+    // without blocking decode, keeping the OSC smooth at display refresh rate.
     bool use_video = mpctx->vo_chain && !mpctx->vo_chain->is_sparse;
     if (use_video && mp_time_sec() - mpctx->start_timestamp < 0.1) {
-        mp_set_timeout(mpctx, 0.1);
-        return;
+        bool can_redraw_retained = mpctx->playback_initialized &&
+                                   vo_has_retained_frame(mpctx->video_out) &&
+                                   !vo_is_file_loading(mpctx->video_out);
+        if (!can_redraw_retained) {
+            mp_set_timeout(mpctx, 0.1);
+            return;
+        }
     }
     bool want_redraw = osd_query_and_reset_want_redraw(mpctx->osd) ||
                        vo_want_redraw(mpctx->video_out);
@@ -864,7 +1273,9 @@ static void handle_cursor_autohide(struct MPContext *mpctx)
         mouse_cursor_visible = true;
     }
 
-    if (mpctx->mouse_timer > now) {
+    if (opts->pause || !mpctx->playing) {
+        mouse_cursor_visible = true;
+    } else if (mpctx->mouse_timer > now) {
         mp_set_timeout(mpctx, mpctx->mouse_timer - now);
     } else {
         mouse_cursor_visible = false;
@@ -880,7 +1291,7 @@ static void handle_cursor_autohide(struct MPContext *mpctx)
         mouse_cursor_visible = true;
 
     if (mouse_cursor_visible != mpctx->mouse_cursor_visible)
-        vo_control(vo, VOCTRL_SET_CURSOR_VISIBILITY, &mouse_cursor_visible);
+        vo_control_async(vo, VOCTRL_SET_CURSOR_VISIBILITY, &mouse_cursor_visible);
     mpctx->mouse_cursor_visible = mouse_cursor_visible;
 }
 
@@ -894,8 +1305,13 @@ static void handle_vo_events(struct MPContext *mpctx)
         mp_notify(mpctx, MP_EVENT_WIN_STATE, NULL);
     if (events & VO_EVENT_DPI)
         mp_notify(mpctx, MP_EVENT_WIN_STATE2, NULL);
-    if (events & VO_EVENT_FOCUS)
+    if (events & VO_EVENT_FOCUS) {
         mp_notify(mpctx, MP_EVENT_FOCUS, NULL);
+        bool focused = false;
+        if (mpctx->paused && mpctx->ao &&
+            vo_control(vo, VOCTRL_GET_FOCUSED, &focused) > 0 && focused)
+            ao_control(mpctx->ao, AOCONTROL_PREWARM, NULL);
+    }
     if (events & VO_EVENT_AMBIENT_LIGHTING_CHANGED)
         mp_notify(mpctx, MP_EVENT_AMBIENT_LIGHTING_CHANGED, NULL);
     if (events & VO_EVENT_PRESENTATION_DELAY)
@@ -1160,7 +1576,11 @@ static void handle_playback_restart(struct MPContext *mpctx)
 {
     struct MPOpts *opts = mpctx->opts;
 
-    if (mpctx->audio_status < STATUS_READY ||
+    bool skip_scrub_audio = mpctx->scrub_mode && mpctx->paused &&
+                            mpctx->vo_chain && !mpctx->vo_chain->is_sparse &&
+                            (!mpctx->hrseek_active || mpctx->scrub_chase);
+
+    if ((!skip_scrub_audio && mpctx->audio_status < STATUS_READY) ||
         mpctx->video_status < STATUS_READY)
         return;
 
@@ -1173,7 +1593,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
         MP_DBG(mpctx, "starting video playback\n");
     }
 
-    if (mpctx->audio_status == STATUS_READY) {
+    if (!skip_scrub_audio && mpctx->audio_status == STATUS_READY) {
         // If a new seek is queued while the current one finishes, don't
         // actually play the audio, but resume seeking immediately.
         if (mpctx->seek.type && mpctx->video_status == STATUS_PLAYING) {
@@ -1187,6 +1607,7 @@ static void handle_playback_restart(struct MPContext *mpctx)
     }
 
     if (!mpctx->restart_complete) {
+        osd_set_subs_frozen(mpctx->osd, false);
         mpctx->hrseek_active = false;
         mpctx->restart_complete = true;
         mpctx->current_seek = (struct seek_params){0};
@@ -1218,6 +1639,12 @@ static void handle_playback_restart(struct MPContext *mpctx)
                    mpctx->playback_pts, mp_status_str(mpctx->audio_status),
                    mp_status_str(mpctx->video_status),
                    get_internal_paused(mpctx) ? " (paused)" : "");
+
+        if (mpctx->scrub_mode && mpctx->scrub_chase && mpctx->paused &&
+            mpctx->scrub_dir < 0 && mpctx->video_pts != MP_NOPTS_VALUE)
+        {
+            mp_scrub_maybe_start_prefetch(mpctx, mpctx->video_pts);
+        }
 
         // To avoid strange effects when using relative seeks, especially if
         // there are no proper audio & video timestamps (seeks after EOF).
@@ -1418,6 +1845,8 @@ void idle_loop(struct MPContext *mpctx)
     // ================= idle loop (STOP state) =========================
     bool need_reinit = true;
     while (mpctx->opts->player_idle_mode && mpctx->stop_play == PT_STOP) {
+        if (mpctx->video_out && vo_is_file_loading(mpctx->video_out))
+            vo_set_file_loading(mpctx->video_out, false);
         if (need_reinit) {
             uninit_audio_out(mpctx);
             handle_force_window(mpctx, true);

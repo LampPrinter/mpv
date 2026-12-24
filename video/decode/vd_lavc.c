@@ -216,12 +216,21 @@ typedef struct lavc_ctx {
     const char *decoder;
     bool hwdec_failed;
     bool hwdec_notified;
+    int post_flush_grace;  // ignore transient open-GOP RASL errors right after seek/flush
     bool force_eof;
     int wait_for_keyframe; // max number of frames to wait for keyframe after reset
 
     bool intra_only;
     int framedrop_flags;
     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+    bool scrub_mode;
+    bool scrub_after_flush;
+    bool scrub_keyframe_sent;
+    bool scrub_frame_emitted;
+    bool scrub_single_fallback;
+    bool scrub_skip_dup_pts;
+    double scrub_emitted_pts;
+    struct demux_packet *scrub_fallback_pkt;
 
     bool hw_probing;
     struct demux_packet **sent_packets;
@@ -912,6 +921,8 @@ static void reset_avctx(struct mp_filter *vd)
     // Wait for the first keyframe after reset to ensure the decoder state is
     // valid. Seeking should already jump to a keyframe, so this is safe.
     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
+    if (ctx->hwdec_notified)
+        ctx->post_flush_grace = 8;
 }
 
 static void flush_all(struct mp_filter *vd)
@@ -929,6 +940,15 @@ static void flush_all(struct mp_filter *vd)
     for (int n = 0; n < ctx->num_requeue_packets; n++)
         talloc_free(ctx->requeue_packets[n]);
     ctx->num_requeue_packets = 0;
+
+    talloc_free(ctx->scrub_fallback_pkt);
+    ctx->scrub_fallback_pkt = NULL;
+    ctx->scrub_after_flush = true;
+    ctx->scrub_keyframe_sent = false;
+    ctx->scrub_frame_emitted = false;
+    ctx->scrub_single_fallback = false;
+    ctx->scrub_skip_dup_pts = false;
+    ctx->scrub_emitted_pts = MP_NOPTS_VALUE;
 
     reset_avctx(vd);
 }
@@ -948,6 +968,7 @@ static void uninit_avctx(struct mp_filter *vd)
 
     ctx->hwdec_failed = false;
     ctx->hwdec_fail_count = 0;
+    ctx->post_flush_grace = 0;
     ctx->max_delay_queue = 0;
     ctx->hw_probing = false;
     ctx->hwdec = (struct hwdec_info){0};
@@ -1214,6 +1235,12 @@ static void handle_err(struct mp_filter *vd)
             ctx->use_hwdec ? " (hardware decoding)" : "");
 
     if (ctx->use_hwdec) {
+        // Ignore transient open-GOP leading RASL reference errors right after
+        // a flush/seek once VideoToolbox has already proven healthy on this stream.
+        if (ctx->hwdec_notified && ctx->post_flush_grace > 0) {
+            ctx->post_flush_grace--;
+            return;
+        }
         ctx->hwdec_fail_count += 1;
         if (ctx->hwdec_fail_count >= hwdec_opts->software_fallback)
             ctx->hwdec_failed = true;
@@ -1250,9 +1277,25 @@ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
 
     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
 
+    bool do_scrub_drain = ctx->scrub_mode && ctx->scrub_after_flush &&
+                          !ctx->num_delay_queue && !ctx->scrub_single_fallback &&
+                          !ctx->scrub_keyframe_sent && !ctx->hw_probing &&
+                          pkt && (pkt->keyframe || ctx->intra_only);
+    if (!ctx->scrub_mode)
+        ctx->scrub_after_flush = false;
+
     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
         return ret;
+
+    if (do_scrub_drain && ret == 0) {
+        int dret = avcodec_send_packet(avctx, NULL);
+        if (dret == 0 || dret == AVERROR_EOF) {
+            talloc_free(ctx->scrub_fallback_pkt);
+            ctx->scrub_fallback_pkt = demux_copy_packet(vd->packet_pool, pkt);
+            ctx->scrub_keyframe_sent = true;
+        }
+    }
 
     if (ctx->hw_probing && ctx->num_sent_packets < 32 &&
         ctx->hwdec_opts->software_fallback <= 32)
@@ -1296,6 +1339,24 @@ static int decode_frame(struct mp_filter *vd)
     int ret = avcodec_receive_frame(avctx, ctx->pic);
     if (ret < 0) {
         if (ret == AVERROR_EOF) {
+            if (ctx->scrub_keyframe_sent) {
+                ctx->scrub_keyframe_sent = false;
+                if (ctx->avctx && avcodec_is_open(ctx->avctx))
+                    avcodec_flush_buffers(ctx->avctx);
+                if (!ctx->num_delay_queue && !ctx->scrub_frame_emitted) {
+                    // Single-keyframe drain yielded no frame (e.g. open-GOP / multi-pkt);
+                    // fall back cleanly to normal decode with zero delay queue.
+                    ctx->scrub_single_fallback = true;
+                    if (ctx->scrub_fallback_pkt) {
+                        MP_TARRAY_INSERT_AT(ctx, ctx->requeue_packets,
+                                            ctx->num_requeue_packets, 0,
+                                            ctx->scrub_fallback_pkt);
+                        ctx->scrub_fallback_pkt = NULL;
+                    }
+                    return 0;
+                }
+                return ret;
+            }
             // If flushing was initialized earlier and has ended now, make it
             // start over in case we get new packets at some point in the future.
             // This must take the delay queue into account, so avctx returns EOF
@@ -1330,6 +1391,8 @@ static int decode_frame(struct mp_filter *vd)
     }
 
     ctx->hwdec_fail_count = 0;
+    if (ctx->post_flush_grace > 0)
+        ctx->post_flush_grace--;
 
     mpi->pts = mp_pts_from_av(ctx->pic->pts, &ctx->codec_timebase);
     mpi->dts = mp_pts_from_av(ctx->pic->pkt_dts, &ctx->codec_timebase);
@@ -1377,7 +1440,8 @@ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
     if (ret == AVERROR(EAGAIN) && ctx->num_requeue_packets)
         return 0; // force retry, so send_queued_packet() gets called
 
-    if (ctx->num_delay_queue <= ctx->max_delay_queue && ret != AVERROR_EOF)
+    int min_delay = (ctx->scrub_mode || ctx->framedrop_flags >= 2) ? 0 : ctx->max_delay_queue;
+    if (ctx->num_delay_queue <= min_delay && ret != AVERROR_EOF)
         return ret;
 
     if (!ctx->num_delay_queue)
@@ -1419,6 +1483,24 @@ static int receive_frame(struct mp_filter *vd, struct mp_frame *out_frame)
         ctx->hw_probing = false;
     }
 
+    if (ctx->scrub_skip_dup_pts) {
+        ctx->scrub_skip_dup_pts = false;
+        if (res->pts != MP_NOPTS_VALUE && ctx->scrub_emitted_pts != MP_NOPTS_VALUE &&
+            res->pts == ctx->scrub_emitted_pts)
+        {
+            talloc_free(res);
+            return 0;
+        }
+    }
+
+    if (ctx->scrub_mode && ctx->scrub_keyframe_sent) {
+        ctx->scrub_frame_emitted = true;
+        ctx->scrub_keyframe_sent = false;
+        ctx->scrub_emitted_pts = res->pts;
+        if (ctx->avctx && avcodec_is_open(ctx->avctx))
+            avcodec_flush_buffers(ctx->avctx);
+    }
+
     *out_frame = MAKE_FRAME(MP_FRAME_VIDEO, res);
     return 0;
 }
@@ -1427,6 +1509,37 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
     switch (cmd) {
+    case VDCTRL_SET_SCRUB_MODE: {
+        bool active = *(bool *)arg;
+        if (ctx->scrub_mode != active) {
+            bool was_sent = ctx->scrub_keyframe_sent;
+            bool was_emitted = ctx->scrub_frame_emitted;
+            ctx->scrub_mode = active;
+            if (!active) {
+                ctx->scrub_keyframe_sent = false;
+                ctx->scrub_frame_emitted = false;
+                ctx->scrub_single_fallback = false;
+                ctx->scrub_after_flush = false;
+                if (was_sent && ctx->avctx && avcodec_is_open(ctx->avctx))
+                    avcodec_flush_buffers(ctx->avctx);
+                if ((was_emitted || was_sent) && ctx->scrub_fallback_pkt) {
+                    MP_TARRAY_INSERT_AT(ctx, ctx->requeue_packets,
+                                        ctx->num_requeue_packets, 0,
+                                        ctx->scrub_fallback_pkt);
+                    ctx->scrub_fallback_pkt = NULL;
+                    ctx->scrub_skip_dup_pts = was_emitted;
+                } else {
+                    talloc_free(ctx->scrub_fallback_pkt);
+                    ctx->scrub_fallback_pkt = NULL;
+                    ctx->scrub_skip_dup_pts = false;
+                    if ((was_emitted || was_sent) && ctx->use_hwdec)
+                        ctx->wait_for_keyframe = HWDEC_WAIT_KEYFRAME_COUNT;
+                }
+                mp_filter_wakeup(vd);
+            }
+        }
+        return CONTROL_TRUE;
+    }
     case VDCTRL_SET_FRAMEDROP:
         ctx->framedrop_flags = *(int *)arg;
         return CONTROL_TRUE;
@@ -1466,6 +1579,9 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
 static void vd_lavc_process(struct mp_filter *vd)
 {
     vd_ffmpeg_ctx *ctx = vd->priv;
+
+    if (ctx->scrub_mode && ctx->scrub_frame_emitted)
+        return;
 
     lavc_process(vd, &ctx->state, send_packet, receive_frame);
 }

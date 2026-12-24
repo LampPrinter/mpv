@@ -1560,6 +1560,40 @@ static int mp_property_seeking(void *ctx, struct m_property *prop,
     return m_property_bool_ro(action, arg, !mpctx->restart_complete);
 }
 
+static int mp_property_scrub_mode(void *ctx, struct m_property *prop,
+                                  int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    switch (action) {
+    case M_PROPERTY_SET:
+        mp_set_scrub_mode(mpctx, *(bool *)arg);
+        return M_PROPERTY_OK;
+    case M_PROPERTY_SWITCH:
+        mp_set_scrub_mode(mpctx, !mpctx->scrub_mode);
+        return M_PROPERTY_OK;
+    default:
+        return m_property_bool_ro(action, arg, mpctx->scrub_mode);
+    }
+}
+
+static int mp_property_scrub_chase(void *ctx, struct m_property *prop,
+                                   int action, void *arg)
+{
+    MPContext *mpctx = ctx;
+    switch (action) {
+    case M_PROPERTY_SET:
+        mpctx->scrub_chase = *(bool *)arg;
+        mp_notify_property(mpctx, "scrub-chase");
+        return M_PROPERTY_OK;
+    case M_PROPERTY_SWITCH:
+        mpctx->scrub_chase = !mpctx->scrub_chase;
+        mp_notify_property(mpctx, "scrub-chase");
+        return M_PROPERTY_OK;
+    default:
+        return m_property_bool_ro(action, arg, mpctx->scrub_chase);
+    }
+}
+
 static int mp_property_playback_abort(void *ctx, struct m_property *prop,
                                       int action, void *arg)
 {
@@ -4765,6 +4799,8 @@ static const struct m_property mp_properties_base[] = {
     {"core-idle", mp_property_core_idle},
     {"eof-reached", mp_property_eof_reached},
     {"seeking", mp_property_seeking},
+    {"scrub-mode", mp_property_scrub_mode},
+    {"scrub-chase", mp_property_scrub_chase},
     {"playback-abort", mp_property_playback_abort},
     {"cache-speed", mp_property_cache_speed},
     {"demuxer-cache-duration", mp_property_demuxer_cache_duration},
@@ -7401,6 +7437,9 @@ static void cmd_apply_profile(void *p)
     struct mp_cmd_ctx *cmd = p;
     struct MPContext *mpctx = cmd->mpctx;
 
+    if (mpctx->stop_play == PT_QUIT)
+        return;
+
     char *profile = cmd->args[0].v.s;
     int mode = cmd->args[1].v.i;
     if (mode == 0) {
@@ -7922,7 +7961,8 @@ const struct mp_cmd_def mp_cmds[] = {
                 {"scaled", 1},
                 {"subtitles", 2},
                 {"osd", 4},
-                {"window", 1|2|4}),
+                {"window", 1|2|4},
+                {"thumbnail", 32}),
                 OPTDEF_INT(2)},
              {"format", OPT_CHOICE(v.i,
                 {"bgr0", 0},
@@ -8563,7 +8603,7 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
 
     if (flags & UPDATE_VIDEO) {
         if (mpctx->video_out) {
-            vo_control(mpctx->video_out, VOCTRL_UPDATE_RENDER_OPTS, NULL);
+            vo_control_async(mpctx->video_out, VOCTRL_UPDATE_RENDER_OPTS, NULL);
             mp_wakeup_core(mpctx);
         }
     }
@@ -8615,7 +8655,22 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
 
     if (opt_ptr == &opts->playback_speed || opt_ptr == &opts->playback_pitch ||
         opt_ptr == &opts->pitch_correction) {
+        double prev_speed = mpctx->audio_speed;
         update_playback_speed(mpctx);
+        // While paused, defer the audio-buffer refresh seek until unpause so
+        // rapid speed taps never trigger repeated exact seeks (and if speed
+        // returns to its pre-pause value before unpause, skip the seek entirely).
+        if (mpctx->opts->pause && mpctx->ao_chain &&
+            mpctx->audio_status >= STATUS_READY &&
+            mpctx->audio_status < STATUS_EOF)
+        {
+            if (!mpctx->speed_change_while_paused) {
+                mpctx->paused_audio_speed = prev_speed;
+                mpctx->speed_change_while_paused = true;
+            }
+            if (opt_ptr != &opts->playback_speed)
+                mpctx->paused_audio_speed = -1.0; // force refresh on pitch/correction change
+        }
         mp_wakeup_core(mpctx);
     }
 

@@ -185,6 +185,14 @@ struct vo_chain {
     bool underrun_signaled;
 };
 
+#define AO_SPEED_HIST_MAX 256
+
+struct ao_speed_seg {
+    double wall;
+    double speed;
+    double base_speed;
+};
+
 // Like vo_chain, for audio.
 struct ao_chain {
     struct mp_log *log;
@@ -203,6 +211,13 @@ struct ao_chain {
     bool out_eof;
     double last_out_pts;
 
+    // Tail-anchored history of (wall_duration, effective_speed, base_speed)
+    // segments written to the AO queue.
+    struct ao_speed_seg speed_hist[AO_SPEED_HIST_MAX];
+    int speed_hist_head;
+    int speed_hist_count;
+    double speed_hist_wall;
+
     double start_pts;
     bool start_pts_known;
 
@@ -210,6 +225,7 @@ struct ao_chain {
     double delayed_start_gap;   // video left to play before the audio starts
     int64_t delayed_start_last; // when the gap was last counted down
     double delayed_start_speed; // playback speed since then, 0 if paused
+    bool resync_delay;
 
     struct track *track;
     struct mp_pin *filter_src;
@@ -243,6 +259,17 @@ extern const int num_ptracks[STREAM_TYPE_COUNT];
 
 // Maximum of all num_ptracks[] values.
 #define MAX_PTRACKS 2
+
+struct scrub_cache_entry {
+    double pts;
+    struct mp_image *img;
+    size_t approx_bytes;
+};
+
+struct scrub_cache_span {
+    double start;
+    double end;
+};
 
 typedef struct MPContext {
     bool initialized;
@@ -430,6 +457,36 @@ typedef struct MPContext {
     bool last_chapter_flag;
 
     bool paused;            // internal pause state
+    bool scrub_mode;        // interactive seekbar scrub active
+    bool scrub_chase;       // progressive intra-GOP chase frames during scrub exact seeks
+    bool scrub_dec_keyframe_only; // vd_lavc currently in single-keyframe halt mode
+    bool hrseek_chase_shown;
+    int64_t hrseek_chase_last_ns;
+    double hrseek_chase_last_pts;
+    double hrseek_decode_pts;
+    double hrseek_gop_start_pts;
+    double hrseek_prev_shown_pts;
+    double scrub_chase_base_pts;
+
+    struct scrub_cache_entry *scrub_cache;
+    int num_scrub_cache;
+    int cap_scrub_cache;
+    size_t scrub_cache_bytes;
+    struct scrub_cache_span scrub_spans[32];
+    int num_scrub_spans;
+    struct mp_image *scrub_cache_pending_img;
+    bool scrub_cache_displayed;
+    double scrub_last_target_pts;
+    int scrub_dir;
+
+    bool scrub_prefetch_active;
+    double scrub_prefetch_seek_pts;
+    double scrub_prefetch_end_pts;
+    double scrub_prefetch_first_pts;
+    double scrub_prefetch_last_pts;
+    double scrub_prefetch_failed_pts;
+    bool speed_change_while_paused;
+    double paused_audio_speed;
     bool playback_active;   // not paused, restarting, loading, unloading
     bool in_playloop;
 
@@ -484,6 +541,7 @@ typedef struct MPContext {
     char *open_format;
     int open_url_flags;
     bool open_for_prefetch;
+    bool open_has_initial_seek;
     bool demuxer_changed;
     // --- All fields below are owned by open_thread, unless open_done was set
     //     to true.
@@ -521,6 +579,11 @@ void uninit_audio_decoder(struct MPContext *mpctx);
 void reinit_audio_decoder(struct MPContext *mpctx);
 int reinit_audio_filters(struct MPContext *mpctx);
 double playing_audio_pts(struct MPContext *mpctx);
+double playing_audio_pts_at(struct MPContext *mpctx, double wall_offset);
+double audio_media_to_wall(struct MPContext *mpctx, double media);
+double audio_wall_to_media(struct MPContext *mpctx, double wall);
+double audio_speed_at_media(struct MPContext *mpctx, double media);
+double audio_playing_base_speed_at(struct MPContext *mpctx, double wall_offset);
 void fill_audio_out_buffers(struct MPContext *mpctx);
 double written_audio_pts(struct MPContext *mpctx);
 void clear_audio_output_buffers(struct MPContext *mpctx);
@@ -628,6 +691,7 @@ void handle_option_callbacks(struct MPContext *mpctx);
 double get_relative_time(struct MPContext *mpctx);
 void reset_playback_state(struct MPContext *mpctx);
 void set_pause_state(struct MPContext *mpctx, bool user_pause);
+void mp_set_scrub_mode(struct MPContext *mpctx, bool active);
 void update_internal_pause_state(struct MPContext *mpctx);
 void update_core_idle_state(struct MPContext *mpctx);
 void add_step_frame(struct MPContext *mpctx, int dir, bool use_seek);
@@ -707,5 +771,11 @@ void mp_force_video_refresh(struct MPContext *mpctx);
 void uninit_video_out(struct MPContext *mpctx);
 void uninit_video_chain(struct MPContext *mpctx);
 double calc_average_frame_duration(struct MPContext *mpctx);
+void mp_scrub_cache_clear(struct MPContext *mpctx);
+void mp_scrub_cache_add_span(struct MPContext *mpctx, double start, double end);
+bool mp_scrub_cache_has_hit(struct MPContext *mpctx, double target_pts);
+struct scrub_cache_entry *mp_scrub_cache_lookup(struct MPContext *mpctx, double target_pts);
+bool mp_scrub_present_cached_frame(struct MPContext *mpctx, struct mp_image *img);
+void mp_scrub_maybe_start_prefetch(struct MPContext *mpctx, double target_pts);
 
 #endif /* MPLAYER_MP_CORE_H */
