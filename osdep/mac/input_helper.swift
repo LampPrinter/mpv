@@ -22,6 +22,8 @@ class InputHelper: NSObject {
     var option: OptionHelper?
     var lock = NSCondition()
     private var input: OpaquePointer?
+    private var scrollPhaseState: String = "idle"
+    private var scrollPhaseGen: UInt64 = 0
 
     let keymap: [mp_keymap] = [
         // special keys
@@ -139,28 +141,116 @@ class InputHelper: NSObject {
         }
     }
 
+    private func queueCommandLocked(_ cmd: String) {
+        guard let input = input else { return }
+        let cCmd = UnsafePointer<Int8>(strdup(cmd))
+        let mpvCmd = mp_input_parse_cmd(input, bstr0(cCmd), "")
+        mp_input_queue_cmd(input, mpvCmd)
+        free(UnsafeMutablePointer(mutating: cCmd))
+    }
+
+    private func emitScrollPhaseLocked(_ next: String, force: Bool = false) {
+        if !force && scrollPhaseState == next { return }
+        scrollPhaseState = next
+        scrollPhaseGen &+= 1
+        queueCommandLocked("no-osd set user-data/mac-scroll-phase \(next):\(scrollPhaseGen)")
+    }
+
+    func cancelScrollPhase() {
+        lock.withLock {
+            guard let input = input else { return }
+            mp_input_set_wheel_touch(input, false, true)
+            if scrollPhaseState != "idle" {
+                emitScrollPhaseLocked("idle", force: true)
+            }
+        }
+    }
+
     func processWheel(event: NSEvent) {
-        if !mouseEnabled() { return }
+        if !mouseEnabled() {
+            cancelScrollPhase()
+            return
+        }
         lock.withLock {
             guard let input = input else { return }
             let modifiers = event.modifierFlags
             let precise = event.hasPreciseScrollingDeltas
-            var deltaX = event.deltaX * 0.1
-            var deltaY = event.deltaY * 0.1
+            let phase = event.phase
+            let momentum = event.momentumPhase
 
-            if !precise {
-                deltaX = modifiers.contains(.shift) ? event.scrollingDeltaY : event.scrollingDeltaX
-                deltaY = modifiers.contains(.shift) ? event.scrollingDeltaX : event.scrollingDeltaY
+            let touchMayBegin = phase.contains(.mayBegin)
+            let touchBegan = phase.contains(.began)
+            let touchActive = touchBegan || phase.contains(.changed) || phase.contains(.stationary)
+            let touchEnded = phase.contains(.ended) || phase.contains(.cancelled)
+            let momentumActive = momentum.contains(.began) || momentum.contains(.changed)
+            let momentumEnded = momentum.contains(.ended) || momentum.contains(.cancelled)
+
+            if touchMayBegin {
+                mp_input_set_wheel_touch(input, false, true)
+                emitScrollPhaseLocked("touch")
+            } else if touchActive {
+                mp_input_set_wheel_touch(input, true, touchBegan)
+                emitScrollPhaseLocked("touch")
+            } else if momentumActive {
+                mp_input_set_wheel_touch(input, false, false)
+                emitScrollPhaseLocked("momentum")
             }
 
-            var key = deltaY > 0 ? SWIFT_WHEEL_UP : SWIFT_WHEEL_DOWN
-            var delta = Double(deltaY)
-            if abs(deltaX) > abs(deltaY) {
-                key = deltaX > 0 ? SWIFT_WHEEL_LEFT : SWIFT_WHEEL_RIGHT
-                delta = Double(deltaX)
+            var key: Int32 = 0
+            var delta: Double = 0
+            var hasDelta = false
+
+            if precise {
+                let scrollX = event.scrollingDeltaX
+                let scrollY = event.scrollingDeltaY
+                if scrollX != 0 || scrollY != 0 {
+                    if abs(scrollX) > abs(scrollY) {
+                        key = scrollX > 0 ? SWIFT_WHEEL_LEFT : SWIFT_WHEEL_RIGHT
+                        delta = Double(scrollX) * 0.01
+                    } else {
+                        key = event.deltaY > 0 ? SWIFT_WHEEL_UP : SWIFT_WHEEL_DOWN
+                        delta = Double(event.deltaY) * 0.1
+                    }
+                    hasDelta = abs(delta) > 0
+                } else {
+                    let deltaX = event.deltaX * 0.1
+                    let deltaY = event.deltaY * 0.1
+                    if deltaX != 0 || deltaY != 0 {
+                        if abs(deltaX) > abs(deltaY) {
+                            key = deltaX > 0 ? SWIFT_WHEEL_LEFT : SWIFT_WHEEL_RIGHT
+                            delta = Double(deltaX)
+                        } else {
+                            key = deltaY > 0 ? SWIFT_WHEEL_UP : SWIFT_WHEEL_DOWN
+                            delta = Double(deltaY)
+                        }
+                        hasDelta = abs(delta) > 0
+                    }
+                }
+            } else {
+                let deltaX = modifiers.contains(.shift) ? event.scrollingDeltaY : event.scrollingDeltaX
+                let deltaY = modifiers.contains(.shift) ? event.scrollingDeltaX : event.scrollingDeltaY
+                if deltaX != 0 || deltaY != 0 {
+                    if abs(deltaX) > abs(deltaY) {
+                        key = deltaX > 0 ? SWIFT_WHEEL_LEFT : SWIFT_WHEEL_RIGHT
+                    } else {
+                        key = deltaY > 0 ? SWIFT_WHEEL_UP : SWIFT_WHEEL_DOWN
+                    }
+                    delta = 1
+                    hasDelta = true
+                }
             }
 
-            mp_input_put_wheel(input, key | mapModifier(modifiers), precise ? abs(delta) : 1)
+            if hasDelta {
+                mp_input_put_wheel(input, key | mapModifier(modifiers), precise ? abs(delta) : 1)
+            }
+
+            if touchEnded && !momentumActive {
+                mp_input_set_wheel_touch(input, false, false)
+                emitScrollPhaseLocked("ended", force: true)
+            } else if momentumEnded {
+                mp_input_set_wheel_touch(input, false, true)
+                emitScrollPhaseLocked("idle", force: true)
+            }
         }
     }
 
@@ -188,11 +278,8 @@ class InputHelper: NSObject {
 
     @discardableResult func command(_ cmd: String) -> Bool {
         lock.withLock {
-            guard let input = input else { return false }
-            let cCmd = UnsafePointer<Int8>(strdup(cmd))
-            let mpvCmd = mp_input_parse_cmd(input, bstr0(cCmd), "")
-            mp_input_queue_cmd(input, mpvCmd)
-            free(UnsafeMutablePointer(mutating: cCmd))
+            guard input != nil else { return false }
+            queueCommandLocked(cmd)
             return true
         }
     }

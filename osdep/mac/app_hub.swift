@@ -57,7 +57,13 @@ class AppHub: NSObject {
             log.log = mp_log_new(nil, mp_client_get_log(mpv), "app")
             option = OptionHelper(UnsafeMutablePointer(mpv), mp_client_get_global(mpv))
             input.option = option
-            DispatchQueue.main.sync { menu = MenuBar(self) }
+            if isApplication {
+                if Thread.isMainThread {
+                    menu = MenuBar(self)
+                } else {
+                    DispatchQueue.main.sync { self.menu = MenuBar(self) }
+                }
+            }
         }
         if let bundlePath = option?.mac.macos_bundle_path, isBundle {
             let path = TypeHelper.toStringArray(bundlePath).joined(separator: ":") + ":" +

@@ -144,6 +144,9 @@ struct vo_internal {
     struct mp_dispatch_queue *dispatch;
     struct dr_helper *dr_helper;
 
+    mp_mutex ts_opts_lock;
+    struct m_config_cache *ts_opts_cache;
+
     // --- The following fields are protected by lock
     mp_mutex lock;
     mp_cond wakeup;
@@ -153,6 +156,7 @@ struct vo_internal {
 
     bool hasframe;
     bool hasframe_rendered;
+    bool last_frame_was_scrub;
     bool request_redraw;            // redraw request from player to VO
     bool want_redraw;               // redraw request from VO to player
     bool send_reset;                // send VOCTRL_RESET
@@ -190,6 +194,7 @@ struct vo_internal {
     int64_t presentation_delay;     // display time minus pts of the last timed frame, INT64_MIN if none
     int64_t vsync_grid;             // a recent vsync of the display, steadied against the feedback's jitter
     int grid_misses;                // display times in a row that were not on the grid
+    int64_t sync_end;               // vsync the current display synced frame ends on, 0 if none
 
     // Timed frames on the vsync grid, see render_frame().
     int64_t last_due;               // vsync the last presented timed frame was due on, 0 if none
@@ -202,6 +207,7 @@ struct vo_internal {
     struct vo_frame *current_frame; // last frame queued to the VO
 
     int64_t wakeup_pts;             // time at which to pull frame from decoder
+    int64_t defer_pts;              // time at which to draw deferred frame_queued
 
     bool rendering;                 // true if an image is being rendered
     struct vo_frame *frame_queued;  // should be drawn next
@@ -211,6 +217,16 @@ struct vo_internal {
 
     double display_fps;
     double reported_display_fps;
+
+    atomic_bool file_loading;
+    atomic_bool changing_file;
+    atomic_bool frame_shown_since_reconfig;
+    atomic_bool scrub_active;
+    atomic_bool fs_animating;
+    atomic_uint_least64_t aspect_transition_size;
+    int64_t draw_time_ema_ns;
+    int64_t gpu_time_ema_ns;
+    int64_t redraw_time_ema_ns;
 
     struct stats_ctx *stats;
 };
@@ -274,16 +290,27 @@ static void read_opts(struct vo *vo)
 static void update_opts(void *p)
 {
     struct vo *vo = p;
+    struct vo_internal *in = vo->in;
 
     if (m_config_cache_update(vo->opts_cache)) {
         read_opts(vo);
         if (vo->driver->control) {
             vo->driver->control(vo, VOCTRL_VO_OPTS_CHANGED, NULL);
-            // "Legacy" update of video position related options.
-            // Unlike VOCTRL_VO_OPTS_CHANGED, often not propagated to backends.
-            vo->driver->control(vo, VOCTRL_SET_PANSCAN, NULL);
+            if (!atomic_load(&in->changing_file)) {
+                // "Legacy" update of video position related options.
+                // Unlike VOCTRL_VO_OPTS_CHANGED, often not propagated to backends.
+                vo->driver->control(vo, VOCTRL_SET_PANSCAN, NULL);
+            }
         }
     }
+}
+
+static void handle_file_change(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+
+    if (atomic_exchange(&in->changing_file, false) && vo->driver->control)
+        vo->driver->control(vo, VOCTRL_SET_PANSCAN, NULL);
 }
 
 // Does not include thread- and VO uninit.
@@ -293,8 +320,10 @@ static void dealloc_vo(struct vo *vo)
 
     // These must be free'd before vo->in->dispatch.
     talloc_free(vo->opts_cache);
+    talloc_free(vo->in->ts_opts_cache);
     mp_mutex_destroy(&vo->params_mutex);
 
+    mp_mutex_destroy(&vo->in->ts_opts_lock);
     mp_mutex_destroy(&vo->in->lock);
     mp_cond_destroy(&vo->in->wakeup);
     talloc_free(vo);
@@ -339,9 +368,11 @@ static struct vo *vo_create(bool probing, struct mpv_global *global,
     mp_dispatch_set_wakeup_fn(vo->in->dispatch, dispatch_wakeup_cb, vo);
     mp_mutex_init(&vo->in->lock);
     mp_cond_init(&vo->in->wakeup);
+    mp_mutex_init(&vo->in->ts_opts_lock);
 
     vo->opts_cache = m_config_cache_alloc(NULL, global, &vo_sub_opts);
     vo->opts = vo->opts_cache->opts;
+    vo->in->ts_opts_cache = m_config_cache_alloc(NULL, global, &vo_sub_opts);
 
     m_config_cache_set_dispatch_change_cb(vo->opts_cache, vo->in->dispatch,
                                           update_opts, vo);
@@ -427,6 +458,7 @@ static void reset_vsync_timings(struct vo *vo)
     struct vo_internal *in = vo->in;
     in->drop_point = 0;
     in->base_vsync = 0;
+    in->sync_end = 0;
     in->expecting_vsync = false;
     in->num_successive_vsyncs = 0;
 }
@@ -674,6 +706,7 @@ static void run_reconfig(void *p)
 
     MP_VERBOSE(vo, "reconfig to %s\n", mp_image_params_to_str(params));
 
+    atomic_store(&in->frame_shown_since_reconfig, false);
     update_opts(vo);
 
     mp_image_params_get_dsize(params, &vo->dwidth, &vo->dheight);
@@ -691,6 +724,7 @@ static void run_reconfig(void *p)
     }
     vo->config_ok = *ret >= 0;
     if (vo->config_ok) {
+        atomic_store(&in->changing_file, false);
         check_vo_caps(vo);
     } else {
         mp_mutex_lock(&vo->params_mutex);
@@ -728,6 +762,95 @@ int vo_reconfig2(struct vo *vo, struct mp_image *img)
     return ret;
 }
 
+void vo_set_file_loading(struct vo *vo, bool loading)
+{
+    if (!vo || !vo->in)
+        return;
+    bool prev = atomic_exchange(&vo->in->file_loading, loading);
+    if (prev && !loading)
+        vo_wakeup(vo);
+}
+
+bool vo_is_file_loading(struct vo *vo)
+{
+    return vo && vo->in && atomic_load(&vo->in->file_loading);
+}
+
+bool vo_has_frame_since_reconfig(struct vo *vo)
+{
+    return vo && vo->in && atomic_load(&vo->in->frame_shown_since_reconfig);
+}
+
+void vo_set_scrub_active(struct vo *vo, bool active)
+{
+    if (!vo || !vo->in)
+        return;
+    bool prev = atomic_exchange(&vo->in->scrub_active, active);
+    if (prev && !active) {
+        struct vo_internal *in = vo->in;
+        mp_mutex_lock(&in->lock);
+        bool skip_redraw = in->frame_queued != NULL;
+        mp_mutex_unlock(&in->lock);
+        if (!skip_redraw)
+            vo_redraw(vo);
+    }
+}
+
+bool vo_is_scrub_active(struct vo *vo)
+{
+    return vo && vo->in && atomic_load(&vo->in->scrub_active);
+}
+
+void vo_set_fs_animating(struct vo *vo, bool animating)
+{
+    if (!vo || !vo->in)
+        return;
+    bool prev = atomic_exchange(&vo->in->fs_animating, animating);
+    if (prev != animating)
+        wakeup_core(vo);
+}
+
+bool vo_is_fs_animating(struct vo *vo)
+{
+    return vo && vo->in && atomic_load(&vo->in->fs_animating);
+}
+
+void vo_report_gpu_time(struct vo *vo, int64_t gpu_ns)
+{
+    if (!vo || !vo->in || gpu_ns <= 0)
+        return;
+    // Clamp single-frame outliers (e.g. cold pipeline compile) so EMA stays tight.
+    gpu_ns = MPCLAMP(gpu_ns, 0, MP_TIME_MS_TO_NS(25));
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    in->gpu_time_ema_ns = in->gpu_time_ema_ns > 0
+        ? (in->gpu_time_ema_ns * 7 + gpu_ns) / 8
+        : gpu_ns;
+    mp_mutex_unlock(&in->lock);
+}
+
+bool vo_is_hidpi_window_scale(struct vo *vo)
+{
+    if (!vo || !vo->in || !vo->in->ts_opts_cache)
+        return true;
+    mp_mutex_lock(&vo->in->ts_opts_lock);
+    m_config_cache_update(vo->in->ts_opts_cache);
+    struct mp_vo_opts *opts = vo->in->ts_opts_cache->opts;
+    bool res = opts->hidpi_window_scale;
+    mp_mutex_unlock(&vo->in->ts_opts_lock);
+    return res;
+}
+
+void vo_set_aspect_transition_size(struct vo *vo, int w, int h)
+{
+    if (!vo || !vo->in)
+        return;
+    uint64_t packed = (w > 0 && h > 0)
+        ? (((uint64_t)(uint32_t)w << 32) | (uint32_t)h)
+        : 0;
+    atomic_store(&vo->in->aspect_transition_size, packed);
+}
+
 static void run_control(void *p)
 {
     void **pp = p;
@@ -743,6 +866,9 @@ static void run_control(void *p)
 int vo_control(struct vo *vo, int request, void *data)
 {
     int ret;
+    if (vo->driver->control_ts &&
+        vo->driver->control_ts(vo, request, data, &ret))
+        return ret;
     void *p[] = {vo, (void *)(intptr_t)request, data, &ret};
     mp_dispatch_run(vo->in->dispatch, run_control, p);
     return ret;
@@ -759,6 +885,13 @@ void vo_control_async(struct vo *vo, int request, void *data)
     case VOCTRL_UPDATE_PLAYBACK_STATE:
         d[2] = talloc_dup(d, (struct voctrl_playback_state *)data);
         break;
+    case VOCTRL_SET_CURSOR_VISIBILITY:
+        d[2] = talloc_dup(d, (bool *)data);
+        break;
+    case VOCTRL_UPDATE_WINDOW_TITLE:
+        d[2] = talloc_strdup(d, (char *)data);
+        break;
+    case VOCTRL_UPDATE_RENDER_OPTS:
     case VOCTRL_KILL_SCREENSAVER:
     case VOCTRL_RESTORE_SCREENSAVER:
         break;
@@ -805,11 +938,14 @@ static void forget_frames(struct vo *vo)
     in->late.held = 0;
     talloc_free(in->frame_queued);
     in->frame_queued = NULL;
+    in->defer_pts = 0;
     in->current_frame_id += VO_MAX_REQ_FRAMES + 1;
     // don't unref current_frame; we always want to be able to redraw it
     if (in->current_frame) {
         in->current_frame->num_vsyncs = 0; // but reset future repeats
         in->current_frame->display_synced = false; // mark discontinuity
+        if (in->last_frame_was_scrub && !atomic_load(&in->scrub_active))
+            in->request_redraw = true;
     }
 }
 
@@ -986,11 +1122,23 @@ void vo_queue_frame(struct vo *vo, struct vo_frame *frame)
     mp_assert(vo->config_ok && !in->frame_queued &&
            (!in->current_frame || in->current_frame->num_vsyncs < 1));
     in->hasframe = true;
+    if (frame->discontinuous)
+        in->current_frame_id += VO_MAX_REQ_FRAMES + 1;
     frame->frame_id = ++(in->current_frame_id);
     in->frame_queued = frame;
     in->wakeup_pts = frame->display_synced
                    ? 0 : frame->pts + MPMAX(frame->duration, 0);
     wakeup_locked(vo);
+    mp_mutex_unlock(&in->lock);
+}
+
+void vo_bump_frame_id(struct vo *vo)
+{
+    if (!vo)
+        return;
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    in->current_frame_id += VO_MAX_REQ_FRAMES + 1;
     mp_mutex_unlock(&in->lock);
 }
 
@@ -1005,20 +1153,25 @@ void vo_wait_frame(struct vo *vo)
     mp_mutex_unlock(&in->lock);
 }
 
-// Returns the predicted display time of the frame submitted at submit_time,
-// or -1 if it cannot be determined.
-static int64_t predict_display_time(const struct vo_vsync_info *vsync, int64_t submit_time)
+// Returns the predicted display time of the last flip, or -1 if it cannot be
+// determined. The flips after the one the backend reports are displayed in
+// order, a vsync apart, and none before the vsync after its flip_page() call.
+static int64_t predict_display_time(struct vo_internal *in, const struct vo_vsync_info *vsync)
 {
     int64_t known = vsync->displayed_time;
     int age = vsync->displayed_age;
     int64_t vd = vsync->vsync_duration;
     if (known <= 0 || (age && vd <= 0))
         return -1;
-    if (!age)
-        return known;
-    int64_t display = known + age * vd;
-    if (submit_time > known)
-        display = MPMAX(display, known + ((submit_time - known) / vd + 1) * vd);
+    int64_t display = known;
+    for (int64_t flip = in->flips - age; flip < in->flips; flip++) {
+        display += vd;
+        // A flip that is not kept any more was called long before.
+        bool kept = flip >= 0 && in->flips - flip <= MP_ARRAY_SIZE(in->presents);
+        int64_t time = kept ? in->presents[flip % MP_ARRAY_SIZE(in->presents)].time : 0;
+        if (time > known)
+            display = MPMAX(display, known + ((time - known) / vd + 1) * vd);
+    }
     return display;
 }
 
@@ -1152,6 +1305,48 @@ static void wait_until(int64_t target, bool exact)
     while (mp_time_ns() < target) {}
 }
 
+// A flip that is displayed late moves the end of the frame, effectively
+// shifting all presentation times after it. This causes the video to be
+// delayed, and resampling has to slow the audio down until the video catches
+// up. In principle it's fine, but it causes unnecessary audio speed changes.
+// So when a flip of the frame is displayed late, shorten the frame's on-screen
+// time by the amount it was delayed, instead of pushing the whole timeline
+// forward. This keeps us in sync with the audio, as long as the frame has a
+// repeat to give up. display-resample is meant to keep the audio in sync at
+// different refresh rates, not to compensate for frames that were displayed
+// too late. Late frames are already not paced correctly.
+// Always called locked.
+static void update_display_synced_end(struct vo *vo, int planned, bool on_grid)
+{
+    struct vo_internal *in = vo->in;
+    struct vo_frame *frame = in->current_frame;
+    // A seek took the frame out of display sync while it was flipped.
+    if (!frame->display_synced)
+        return;
+    if (!on_grid) {
+        if (planned)
+            in->sync_end = 0;
+        return;
+    }
+    if (planned) {
+        int late = in->sync_end ? lrint((in->vsync_grid - in->sync_end) / in->vsync_interval) : 0;
+        in->sync_end = in->vsync_grid + (int64_t)(MPMAX(planned - late, 1) * in->vsync_interval);
+    }
+    if (!in->sync_end || frame->num_vsyncs < 1)
+        return;
+    int left = MPMAX(lrint((in->sync_end - in->vsync_grid) / in->vsync_interval) - 1, 0);
+    if (left == frame->num_vsyncs)
+        return;
+    MP_VERBOSE(vo, "Display synced frame has %d flips left, not %d\n", left, frame->num_vsyncs);
+    // The offsets of the next draw were stepped by one vsync.
+    int skipped = frame->num_vsyncs - MPMAX(left, 1);
+    frame->vsync_offset += skipped * frame->vsync_interval;
+    frame->ideal_frame_vsync += skipped * frame->ideal_frame_vsync_duration;
+    frame->num_vsyncs = left;
+    if (!left)
+        wakeup_core(vo);
+}
+
 static bool render_frame(struct vo *vo)
 {
     struct vo_internal *in = vo->in;
@@ -1167,6 +1362,37 @@ static bool render_frame(struct vo *vo)
         if (in->frame_queued->display_synced &&
             !(in->current_frame && in->current_frame->display_synced))
             sync_target = in->frame_queued->pts - in->flip_queue_offset;
+        int64_t now = mp_time_ns();
+        int64_t target = in->frame_queued->display_synced ? 0 :
+                         in->frame_queued->pts - in->flip_queue_offset;
+        if (!in->frame_queued->display_synced && !in->follows &&
+            in->frame_queued->duration >= 0 && in->vsync_grid &&
+            in->vsync_interval > 1 && now - in->vsync_grid < MP_TIME_S_TO_NS(1))
+        {
+            double slots = (in->frame_queued->pts - in->vsync_grid) / in->vsync_interval;
+            double below = floor(slots);
+            bool up = (slots - below) > in->round_edge;
+            int64_t est_due = in->vsync_grid + (int64_t)(in->vsync_interval * (below + up));
+            target = est_due - (int64_t)(in->vsync_interval * (1 + in->late.lead) / 2);
+        }
+        int64_t lead_ns = MP_TIME_MS_TO_NS(3);
+        int64_t est_ns = MPMAX(in->draw_time_ema_ns, in->gpu_time_ema_ns);
+        if (est_ns > 0) {
+            int64_t max_lead = MP_TIME_MS_TO_NS(20);
+            if (in->frame_queued->duration > 0) {
+                int64_t frac_cap = in->frame_queued->duration * 3 / 4;
+                max_lead = MPMIN(max_lead, MPMAX(lead_ns, frac_cap));
+            }
+            lead_ns = MPCLAMP(est_ns + MP_TIME_US_TO_NS(1500),
+                              MP_TIME_US_TO_NS(2500), max_lead);
+        }
+        if (!in->frame_queued->display_synced && !in->paused &&
+            in->hasframe_rendered && target > now + lead_ns)
+        {
+            in->defer_pts = target - lead_ns;
+            goto done;
+        }
+        in->defer_pts = 0;
         talloc_free(in->current_frame);
         in->current_frame = in->frame_queued;
         in->frame_queued = NULL;
@@ -1189,6 +1415,7 @@ static bool render_frame(struct vo *vo)
     int64_t pts = frame->pts;
     int64_t duration = frame->duration;
     int64_t end_time = pts + duration;
+    int planned = frame->repeat ? 0 : frame->num_vsyncs;
 
     // Time at which we should flip_page on the VO.
     int64_t target = frame->display_synced ? sync_target : pts - in->flip_queue_offset;
@@ -1327,6 +1554,7 @@ static bool render_frame(struct vo *vo)
             (in->current_frame->num_vsyncs < 1 || !use_vsync);
         // This draw covers every redraw request made so far.
         in->request_redraw = false;
+        vo->want_redraw = false;
         mp_mutex_unlock(&in->lock);
 
         if (can_queue)
@@ -1334,15 +1562,58 @@ static bool render_frame(struct vo *vo)
 
         stats_time_start(in->stats, "video-draw");
 
+        bool drew_scrub = atomic_load(&in->scrub_active);
+        int64_t draw_start = mp_time_ns();
         in->visible = vo->driver->draw_frame(vo, frame);
+        int64_t draw_dur = MPCLAMP(mp_time_ns() - draw_start, 0, MP_TIME_MS_TO_NS(25));
 
         stats_time_end(in->stats, "video-draw");
 
-        wait_until(target, follows);
+        // When draw_frame() started well ahead of target (e.g. heavy fullscreen shaders),
+        // re-composite only the OSD onto the pending swapchain image right before flip_page()
+        // if newer OSD animation frames arrived while waiting — eliminating stale-OSD freezes
+        // without re-running video shaders or hurting video frame pacing.
+        if (in->visible && !display_synced && !(vo->driver->caps & VO_CAP_FRAMEOWNER)) {
+            mp_mutex_lock(&in->lock);
+            int64_t r_ema = in->redraw_time_ema_ns;
+            mp_mutex_unlock(&in->lock);
+            int64_t earliest_lead = r_ema > 0
+                ? MPCLAMP(r_ema + MP_TIME_US_TO_NS(1500), MP_TIME_MS_TO_NS(3), MP_TIME_MS_TO_NS(6))
+                : MP_TIME_MS_TO_NS(4);
+            int64_t latest_lead = r_ema > 0
+                ? MPCLAMP(r_ema, MP_TIME_US_TO_NS(1500), MP_TIME_US_TO_NS(3500))
+                : MP_TIME_MS_TO_NS(2);
+            int64_t earliest_at = target - earliest_lead;
+            int64_t latest_at = target - latest_lead;
+            mp_mutex_lock(&in->lock);
+            while (!in->terminate && !in->send_reset &&
+                   earliest_at > mp_time_ns() + MP_TIME_MS_TO_NS(1))
+                mp_cond_timedwait_until(&in->wakeup, &in->lock, earliest_at);
+            while (!in->request_redraw && !in->terminate && !in->send_reset) {
+                if (mp_time_ns() >= latest_at)
+                    break;
+                mp_cond_timedwait_until(&in->wakeup, &in->lock, latest_at);
+            }
+            bool skip_wait = in->terminate || in->send_reset;
+            bool need_osd_refresh = in->request_redraw && !skip_wait &&
+                                    (target - mp_time_ns() >= MP_TIME_US_TO_NS(1500));
+            if (need_osd_refresh)
+                in->request_redraw = false;
+            mp_mutex_unlock(&in->lock);
+            if (need_osd_refresh)
+                vo->driver->control(vo, VOCTRL_REFRESH_PENDING_OSD, frame);
+            if (!skip_wait)
+                wait_until(target, follows);
+        } else {
+            wait_until(target, follows);
+        }
 
         stats_time_start(in->stats, "video-flip");
 
+        handle_file_change(vo);
+
         int64_t present_time = mp_time_ns();
+        atomic_store(&in->frame_shown_since_reconfig, true);
         vo->driver->flip_page(vo);
 
         struct vo_vsync_info vsync = {
@@ -1350,21 +1621,31 @@ static bool render_frame(struct vo *vo)
         };
         if (vo->driver->get_vsync)
             vo->driver->get_vsync(vo, &vsync);
-        int64_t display_time = predict_display_time(&vsync, present_time);
-        bool have_feedback = display_time > 0;
-
-        // Make up some crap if presentation feedback is missing.
-        if (!have_feedback)
-            display_time = mp_time_ns();
+        int64_t flipped = mp_time_ns();
 
         stats_time_end(in->stats, "video-flip");
 
         mp_mutex_lock(&in->lock);
+        in->last_frame_was_scrub = drew_scrub;
+        if (!frame->repeat && !in->paused && draw_dur > 0) {
+            in->draw_time_ema_ns = in->draw_time_ema_ns > 0
+                ? (in->draw_time_ema_ns * 7 + draw_dur) / 8
+                : draw_dur;
+        }
         in->dropped_frame = prev_drop_count < vo->in->drop_count;
         in->rendering = false;
+        int64_t post_flip_lead = (in->redraw_time_ema_ns > 0 && in->vsync_interval > 1)
+            ? MPMIN(in->redraw_time_ema_ns, (int64_t)(in->vsync_interval / 2))
+            : 0;
+        vo->previous_redraw_time = flipped - post_flip_lead;
 
-        in->refresh_kind = have_feedback ? vsync.refresh_kind : VO_REFRESH_UNKNOWN;
         record_present(in, (struct present_record){present_time, pts, due});
+        int64_t display_time = predict_display_time(in, &vsync);
+        bool have_feedback = display_time > 0;
+        // Make up some crap if presentation feedback is missing.
+        if (!have_feedback)
+            display_time = flipped;
+        in->refresh_kind = have_feedback ? vsync.refresh_kind : VO_REFRESH_UNKNOWN;
         // The flip the backend reports as displayed, if it measured the time
         // and the flip is one of the last.
         int64_t shown_flip = in->flips - 1 - vsync.displayed_age;
@@ -1388,6 +1669,8 @@ static bool render_frame(struct vo *vo)
         bool grid = have_feedback && in->vsync_interval > 1 && !in->follows;
         bool on_grid = grid && update_vsync_grid(in, display_time);
         update_vsync_timing_after_swap(vo, display_time, grid, on_grid);
+        if (use_vsync)
+            update_display_synced_end(vo, planned, on_grid);
     }
 
     if (vo->driver->caps & VO_CAP_NORETAIN) {
@@ -1401,7 +1684,7 @@ static bool render_frame(struct vo *vo)
     // A redraw request that arrived while the VO was unlocked, will be handled
     // by the already queued frame. Clear pending redraw requests to avoid
     // unnecessary wakeups.
-    if (in->frame_queued)
+    if (in->frame_queued && in->frame_queued->display_synced)
         in->request_redraw = false;
 
     if (in->current_frame && in->current_frame->num_vsyncs &&
@@ -1438,8 +1721,18 @@ static void do_redraw(struct vo *vo)
 
     bool full_redraw = in->dropped_frame;
     struct vo_frame *frame = vo_frame_ref(in->current_frame);
-    if (frame)
+    if (frame) {
         in->dropped_frame = false;
+    } else if (vo->params && !vo->params->force_window &&
+               !atomic_load(&in->frame_shown_since_reconfig))
+    {
+        // A real video stream just reconfigured and its first frame has not
+        // been presented yet; avoid presenting a blank black dummy frame
+        // (which also transiently resets HDR/colorspace state on the swapchain).
+        in->want_redraw = false;
+        mp_mutex_unlock(&in->lock);
+        return;
+    }
     struct vo_frame dummy = {0};
     if (!frame)
         frame = &dummy;
@@ -1451,8 +1744,21 @@ static void do_redraw(struct vo *vo)
     record_present(in, (struct present_record){0});
     mp_mutex_unlock(&in->lock);
 
+    bool drew_scrub = atomic_load(&in->scrub_active);
+    int64_t redraw_start = mp_time_ns();
+    vo->driver->control(vo, VOCTRL_REDRAW, NULL);
     vo->driver->draw_frame(vo, frame);
     vo->driver->flip_page(vo);
+    int64_t redraw_dur = MPCLAMP(mp_time_ns() - redraw_start, 0, MP_TIME_MS_TO_NS(15));
+
+    mp_mutex_lock(&in->lock);
+    in->last_frame_was_scrub = drew_scrub;
+    if (redraw_dur > 0) {
+        in->redraw_time_ema_ns = in->redraw_time_ema_ns > 0
+            ? (in->redraw_time_ema_ns * 3 + redraw_dur) / 4
+            : redraw_dur;
+    }
+    mp_mutex_unlock(&in->lock);
 
     if (frame != &dummy && !(vo->driver->caps & VO_CAP_FRAMEOWNER))
         talloc_free(frame);
@@ -1470,6 +1776,7 @@ static MP_THREAD_VOID vo_thread(void *ptr)
     struct vo *vo = ptr;
     struct vo_internal *in = vo->in;
     bool vo_paused = false;
+    bool vo_live_resize = false;
 
     mp_thread_set_name("vo");
     mp_thread_set_min_timer_slack();
@@ -1494,23 +1801,68 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             break;
         stats_event(in->stats, "iterations");
         vo->driver->control(vo, VOCTRL_CHECK_EVENTS, NULL);
+        if (vo->live_resize != vo_live_resize) {
+            vo_live_resize = vo->live_resize;
+            mp_mutex_lock(&in->lock);
+            reset_vsync_timings(vo);
+            in->vsync_grid = 0;
+            in->last_due = 0;
+            restart_lateness(in);
+            in->late.drop = false;
+            in->num_total_vsync_samples = 0;
+            in->num_vsync_samples = 0;
+            if (in->nominal_vsync_interval > 0)
+                in->vsync_interval = MPMAX(in->nominal_vsync_interval, 1);
+            mp_mutex_unlock(&in->lock);
+            wakeup_core(vo);
+        }
+        mp_mutex_lock(&in->lock);
+        bool send_reset = in->send_reset;
+        in->send_reset = false;
+        bool send_pause = in->paused != vo_paused;
+        vo_paused = in->paused;
+        mp_mutex_unlock(&in->lock);
+
+        if (send_reset)
+            vo->driver->control(vo, VOCTRL_RESET, NULL);
+        if (send_pause)
+            vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
+
         bool working = render_frame(vo);
         int64_t now = mp_time_ns();
         int64_t wait_until = now + MP_TIME_S_TO_NS(working ? 0 : 1000);
         bool wakeup_on_done = false;
+        bool woke_core_for_pts = false;
         int64_t wakeup_core_after = 0;
 
         mp_mutex_lock(&in->lock);
+        int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
+        int64_t redraw_interval = vo_live_resize && in->nominal_vsync_interval > 1
+            ? MPMIN(max_interval, (int64_t)(in->nominal_vsync_interval / 2))
+            : max_interval;
         if (in->wakeup_pts) {
             if (in->wakeup_pts > now) {
                 wait_until = MPMIN(wait_until, in->wakeup_pts);
             } else {
                 in->wakeup_pts = 0;
                 wakeup_core(vo);
+                woke_core_for_pts = true;
             }
         }
+        if (in->defer_pts) {
+            if (in->defer_pts > now) {
+                wait_until = MPMIN(wait_until, in->defer_pts);
+            } else {
+                in->defer_pts = 0;
+                wait_until = now;
+            }
+        }
+        int64_t wakeup_pts = in->wakeup_pts;
+        int64_t defer_pts = in->defer_pts;
         if (vo->want_redraw) {
             in->want_redraw = true;
+            if (vo_live_resize)
+                in->request_redraw = true;
             wakeup_core(vo);
         }
         if ((!working && !in->rendering && !in->frame_queued) && in->wakeup_on_done) {
@@ -1523,9 +1875,10 @@ static MP_THREAD_VOID vo_thread(void *ptr)
         }
         vo->want_redraw = false;
         bool redraw = in->request_redraw;
-        bool send_reset = in->send_reset;
+        int64_t redraw_ema_ns = in->redraw_time_ema_ns;
+        send_reset = in->send_reset;
         in->send_reset = false;
-        bool send_pause = in->paused != vo_paused;
+        send_pause = in->paused != vo_paused;
         vo_paused = in->paused;
         mp_mutex_unlock(&in->lock);
 
@@ -1535,14 +1888,28 @@ static MP_THREAD_VOID vo_thread(void *ptr)
             vo->driver->control(vo, vo_paused ? VOCTRL_PAUSE : VOCTRL_RESUME, NULL);
         if (wait_until > now && redraw) {
             // Allow manual redraws at most at display fps.
-            int64_t max_interval = in->vsync_interval > 1 ? in->vsync_interval : 0;
+            if (woke_core_for_pts) {
+                wait_vo(vo, now + MP_TIME_MS_TO_NS(2));
+                continue;
+            }
+            int64_t guard_max = redraw_interval > 0 ? redraw_interval / 2 : MP_TIME_MS_TO_NS(4);
+            int64_t pre_frame_guard = redraw_ema_ns > 0
+                ? MPMIN(MPMAX(redraw_ema_ns, MP_TIME_MS_TO_NS(1.5)), guard_max)
+                : MPMIN(guard_max, MP_TIME_MS_TO_NS(2));
+            if ((wakeup_pts > 0 || defer_pts > 0) && wait_until <= now + pre_frame_guard) {
+                wait_vo(vo, wait_until);
+                continue;
+            }
             // Some windowing platforms break if we submit frames too fast.
-            if (vo->previous_redraw_time + max_interval <= now) {
-                vo->driver->control(vo, VOCTRL_REDRAW, NULL);
+            // Stamp redraw start time (not end time) and allow a small timer-jitter
+            // margin so paused/idle OSD animations can sustain full display fps
+            // instead of adding draw_frame()+flip_page() latency to every interval.
+            int64_t min_redraw_gap = redraw_interval - redraw_interval / 8;
+            if (vo->previous_redraw_time + min_redraw_gap <= now) {
+                vo->previous_redraw_time = mp_time_ns();
                 do_redraw(vo); // now is a good time
-                vo->previous_redraw_time = now;
             } else {
-                wait_vo(vo, now + max_interval);
+                wait_vo(vo, MPMIN(wait_until, vo->previous_redraw_time + min_redraw_gap));
             }
             continue;
         }
@@ -1580,7 +1947,7 @@ void vo_set_paused(struct vo *vo, bool paused)
     mp_mutex_lock(&in->lock);
     if (in->paused != paused) {
         in->paused = paused;
-        if (in->paused && in->dropped_frame) {
+        if (in->paused) {
             in->request_redraw = true;
             wakeup_core(vo);
         }
@@ -1590,6 +1957,11 @@ void vo_set_paused(struct vo *vo, bool paused)
         wakeup_locked(vo);
     }
     mp_mutex_unlock(&in->lock);
+}
+
+void vo_set_changing_file(struct vo *vo)
+{
+    atomic_store(&vo->in->changing_file, true);
 }
 
 int64_t vo_get_drop_count(struct vo *vo)
@@ -1612,9 +1984,9 @@ void vo_redraw(struct vo *vo)
 {
     struct vo_internal *in = vo->in;
     mp_mutex_lock(&in->lock);
+    in->want_redraw = false;
     if (!in->request_redraw) {
         in->request_redraw = true;
-        in->want_redraw = false;
         wakeup_locked(vo);
     }
     mp_mutex_unlock(&in->lock);
@@ -1644,6 +2016,15 @@ void vo_seek_reset(struct vo *vo)
 bool vo_has_frame(struct vo *vo)
 {
     return vo->in->hasframe;
+}
+
+bool vo_has_retained_frame(struct vo *vo)
+{
+    struct vo_internal *in = vo->in;
+    mp_mutex_lock(&in->lock);
+    bool r = in->current_frame != NULL;
+    mp_mutex_unlock(&in->lock);
+    return r;
 }
 
 static void run_query_format(void *p)
@@ -1677,9 +2058,12 @@ void vo_get_src_dst_rects(struct vo *vo, struct mp_rect *out_src,
         *out_osd = (struct mp_osd_res){0};
         return;
     }
-    mp_get_src_dst_rects(vo->log, vo->opts, vo->driver->caps, vo->params,
-                         vo->dwidth, vo->dheight, vo->monitor_par,
-                         out_src, out_dst, out_osd);
+    uint64_t packed = vo->in ? atomic_load(&vo->in->aspect_transition_size) : 0;
+    int layout_w = (int)(uint32_t)(packed >> 32);
+    int layout_h = (int)(uint32_t)(packed & 0xFFFFFFFFu);
+    mp_get_src_dst_rects_ex(vo->log, vo->opts, vo->driver->caps, vo->params,
+                            vo->dwidth, vo->dheight, layout_w, layout_h,
+                            vo->monitor_par, out_src, out_dst, out_osd);
 }
 
 // flip_page[_timed] will be called offset_us nanoseconds too early.

@@ -18,7 +18,11 @@ if swift_ver.version_compare('>=6.0')
 endif
 
 # silence OpenGL deprecations as long as we still support cocoa-cb
-swift_flags += ['-Xcc', '-DGL_SILENCE_DEPRECATION']
+swift_flags += ['-Xcc', '-DGL_SILENCE_DEPRECATION',
+                '-file-prefix-map', source_root + '=/src',
+                '-debug-prefix-map', source_root + '=/src',
+                '-Xcc', '-ffile-prefix-map=' + source_root + '=/src',
+                '-Xcc', '-fdebug-prefix-map=' + source_root + '=/src']
 
 if get_option('debug')
     swift_flags += '-g'
@@ -56,10 +60,12 @@ swift_lib_dir_py = find_program(join_paths(tools_directory, 'macos-swift-lib-dir
 swift_lib_dir = run_command(swift_lib_dir_py, swift_prog.full_path(), check: true).stdout()
 message('Detected Swift library directory: ' + swift_lib_dir)
 
-# linker flags
-swift_link_flags = ['-L' + swift_lib_dir, '-Xlinker', '-rpath',
-                    '-Xlinker', swift_lib_dir, '-rdynamic', '-Xlinker',
-                    '-add_ast_path', '-Xlinker', module]
+# linker flags (omit host dev-tools rpath and N_AST swiftmodule path in release builds)
+swift_link_flags = ['-L' + swift_lib_dir, '-rdynamic']
+if get_option('debug')
+    swift_link_flags += ['-Xlinker', '-rpath', '-Xlinker', swift_lib_dir,
+                         '-Xlinker', '-add_ast_path', '-Xlinker', module]
+endif
 if swift_ver.version_compare('>=5.0')
     swift_link_flags += ['-Xlinker', '-rpath', '-Xlinker',
                          '/usr/lib/swift', '-L/usr/lib/swift']

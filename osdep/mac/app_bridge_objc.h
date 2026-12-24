@@ -21,6 +21,8 @@
 #include "player/client.h"
 #include "video/out/libmpv.h"
 #include "mpv/render_gl.h"
+#include "mpv/mac_embed.h"
+#include "osdep/timer.h"
 
 #include "options/m_config.h"
 #include "player/core.h"

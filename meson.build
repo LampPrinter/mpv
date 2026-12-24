@@ -441,6 +441,7 @@ if features['cocoa']
     sources += files('osdep/language-mac.c',
                      'osdep/utils-mac.c',
                      'osdep/mac/app_bridge.m',
+                     'osdep/mac/mac_embed_bridge.m',
                      'player/clipboard/clipboard-mac.m')
     main_fn_source = files('osdep/main-fn-mac.c')
 endif
@@ -1781,7 +1782,7 @@ endif
 
 # Set config.h
 conf_data = configuration_data()
-conf_data.set_quoted('CONFIGURATION', meson.build_options().strip().replace('\\', '\\\\'))
+conf_data.set_quoted('CONFIGURATION', 'vela-libmpv-arm64')
 conf_data.set_quoted('DEFAULT_OPTICAL_DEVICE', optical_device)
 
 # Loop over all features in the build, create a define and add them to config.h
@@ -1855,7 +1856,7 @@ if get_option('libmpv')
     pkg.generate(libmpv, version: client_api_version,
                  description: 'mpv media player client library')
 
-    headers = ['include/mpv/client.h', 'include/mpv/render.h',
+    headers = ['include/mpv/client.h', 'include/mpv/mac_embed.h', 'include/mpv/render.h',
                'include/mpv/render_d3d11.h', 'include/mpv/render_gl.h',
                'include/mpv/stream_cb.h']
     install_headers(headers, subdir: 'mpv')

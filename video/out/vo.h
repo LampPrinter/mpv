@@ -66,6 +66,8 @@ enum mp_voctrl {
     VOCTRL_RESUME,
     /* signal a redraw occurred */
     VOCTRL_REDRAW,
+    /* re-composite updated OSD onto pending unsubmitted swapchain frame */
+    VOCTRL_REFRESH_PENDING_OSD,
 
     VOCTRL_SET_PANSCAN,
 
@@ -182,6 +184,7 @@ struct voctrl_performance_data {
 
 struct voctrl_screenshot {
     bool scaled, subs, osd, high_bit_depth, native_csp;
+    int max_dim;
     struct mp_image *res;
 };
 
@@ -262,6 +265,9 @@ struct vo_frame {
     bool display_synced;
     // Dropping the frame is allowed if the VO is behind.
     bool can_drop;
+    // Set by scrub fast paths when frames[0] is not a continuation of the
+    // previous vo_queue_frame() sliding window (forces a frame_id jump).
+    bool discontinuous;
     // The current frame to be drawn.
     // Warning: When OSD should be redrawn in --force-window --idle mode, this
     //          can be NULL. The VO should draw a black background, OSD on top.
@@ -368,6 +374,16 @@ struct vo_driver {
      * Control interface
      */
     int (*control)(struct vo *vo, uint32_t request, void *data);
+
+    /*
+     * Optional thread-safe, non-blocking fast path for read-only control()
+     * requests that never touch VO-thread rendering state or emit VO events.
+     * Returns true if handled (writing the VO_* status to *ret), or false to
+     * fall back to the serialized VO-thread control().
+     * The only guarantee is that preinit() has finished and uninit() has not
+     * started.
+     */
+    bool (*control_ts)(struct vo *vo, uint32_t request, void *data, int *ret);
 
     /*
      * lavc callback for direct rendering
@@ -527,6 +543,10 @@ struct vo {
     bool want_redraw;   // redraw as soon as possible
     int64_t previous_redraw_time;
 
+    // window is being interactively resized, renderers may use cheaper settings.
+    // set by the windowing context, only accessed on the VO thread.
+    bool live_resize;
+
     // current window state
     int dwidth;
     int dheight;
@@ -549,16 +569,29 @@ void vo_control_async(struct vo *vo, int request, void *data);
 bool vo_is_ready_for_frame(struct vo *vo, int64_t next_pts);
 bool vo_is_visible(struct vo *vo);
 void vo_queue_frame(struct vo *vo, struct vo_frame *frame);
+void vo_bump_frame_id(struct vo *vo);
 void vo_wait_frame(struct vo *vo);
 void vo_wait_on_vo(struct vo *vo, bool wait);
 bool vo_still_displaying(struct vo *vo);
 void vo_request_wakeup_on_done(struct vo *vo);
 bool vo_has_frame(struct vo *vo);
+bool vo_has_retained_frame(struct vo *vo);
+void vo_set_file_loading(struct vo *vo, bool loading);
+bool vo_is_file_loading(struct vo *vo);
+bool vo_has_frame_since_reconfig(struct vo *vo);
+void vo_set_fs_animating(struct vo *vo, bool animating);
+bool vo_is_fs_animating(struct vo *vo);
+void vo_set_scrub_active(struct vo *vo, bool active);
+bool vo_is_scrub_active(struct vo *vo);
+void vo_report_gpu_time(struct vo *vo, int64_t gpu_ns);
+bool vo_is_hidpi_window_scale(struct vo *vo);
+void vo_set_aspect_transition_size(struct vo *vo, int w, int h);
 void vo_redraw(struct vo *vo);
 bool vo_want_redraw(struct vo *vo);
 void vo_seek_reset(struct vo *vo);
 void vo_destroy(struct vo *vo);
 void vo_set_paused(struct vo *vo, bool paused);
+void vo_set_changing_file(struct vo *vo);
 int64_t vo_get_drop_count(struct vo *vo);
 void vo_increment_drop_count(struct vo *vo, int64_t n);
 int64_t vo_get_delayed_count(struct vo *vo);

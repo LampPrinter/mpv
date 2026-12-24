@@ -147,6 +147,7 @@ struct input_ctx {
     struct wheel_state wheel_state_x; // MP_WHEEL_LEFT/MP_WHEEL_RIGHT
     struct wheel_state *wheel_current; // The direction currently being scrolled
     double last_wheel_time; // mp_time_sec() of the last wheel event
+    bool wheel_touch_active; // Direct trackpad finger contact is active
 
     // List of command binding sections
     struct cmd_bind_section **sections;
@@ -734,12 +735,12 @@ static bool process_wheel(struct input_ctx *ictx, int code, double *scale,
 
     // Reset accumulators if it's determined that the user finished scrolling
     double now = mp_time_sec();
-    if (now > ictx->last_wheel_time + DEADZONE_SCROLL_TIME) {
+    if (!ictx->wheel_touch_active && now > ictx->last_wheel_time + DEADZONE_SCROLL_TIME) {
         ictx->wheel_current = NULL;
         ictx->wheel_state_y.dead_zone_accum = 0;
         ictx->wheel_state_x.dead_zone_accum = 0;
     }
-    if (now > ictx->last_wheel_time + UNIT_SCROLL_TIME) {
+    if (!ictx->wheel_touch_active && now > ictx->last_wheel_time + UNIT_SCROLL_TIME) {
         ictx->wheel_state_y.unit_accum = 0;
         ictx->wheel_state_x.unit_accum = 0;
     }
@@ -881,6 +882,20 @@ void mp_input_put_wheel(struct input_ctx *ictx, int direction, double value)
     input_unlock(ictx);
 }
 
+void mp_input_set_wheel_touch(struct input_ctx *ictx, bool active, bool reset_axis)
+{
+    input_lock(ictx);
+    ictx->wheel_touch_active = active;
+    if (reset_axis) {
+        ictx->wheel_current = NULL;
+        ictx->wheel_state_y.dead_zone_accum = 0;
+        ictx->wheel_state_x.dead_zone_accum = 0;
+        ictx->wheel_state_y.unit_accum = 0;
+        ictx->wheel_state_x.unit_accum = 0;
+    }
+    input_unlock(ictx);
+}
+
 void mp_input_set_mouse_transform(struct input_ctx *ictx, struct mp_rect *dst,
                                   struct mp_rect *src)
 {
@@ -915,9 +930,8 @@ static void set_mouse_pos(struct input_ctx *ictx, int x, int y, bool quiet)
 {
     MP_TRACE(ictx, "mouse move %d/%d\n", x, y);
 
-    if (ictx->mouse_raw_x == x && ictx->mouse_raw_y == y) {
+    if (ictx->mouse_raw_x == x && ictx->mouse_raw_y == y)
         return;
-    }
     ictx->mouse_raw_x = x;
     ictx->mouse_raw_y = y;
 
@@ -1322,7 +1336,7 @@ unsigned int mp_input_get_mouse_event_counter(struct input_ctx *ictx)
     // Make the frontend always display the mouse cursor (as long as it's not
     // forced invisible) if mouse input is desired.
     input_lock(ictx);
-    if (test_mouse_active(ictx, ictx->mouse_x, ictx->mouse_y))
+    if (ictx->mouse_hover && test_mouse_active(ictx, ictx->mouse_x, ictx->mouse_y))
         ictx->mouse_event_counter++;
     int ret = ictx->mouse_event_counter;
     input_unlock(ictx);
@@ -1445,7 +1459,10 @@ static void disable_section(struct input_ctx *ictx, bstr name)
 void mp_input_disable_section(struct input_ctx *ictx, char *name)
 {
     input_lock(ictx);
+    int prev = ictx->num_active_sections;
     disable_section(ictx, bstr0(name));
+    if (ictx->num_active_sections != prev)
+        mp_input_wakeup(ictx);
     input_unlock(ictx);
 }
 
@@ -1476,13 +1493,17 @@ void mp_input_enable_section(struct input_ctx *ictx, char *name, int flags)
                  ictx->active_sections[n].flags);
     }
 
+    mp_input_wakeup(ictx);
     input_unlock(ictx);
 }
 
 void mp_input_disable_all_sections(struct input_ctx *ictx)
 {
     input_lock(ictx);
-    ictx->num_active_sections = 0;
+    if (ictx->num_active_sections > 0) {
+        ictx->num_active_sections = 0;
+        mp_input_wakeup(ictx);
+    }
     input_unlock(ictx);
 }
 
@@ -1491,8 +1512,16 @@ void mp_input_set_section_mouse_area(struct input_ctx *ictx, char *name,
 {
     input_lock(ictx);
     struct cmd_bind_section *s = get_bind_section(ictx, bstr0(name));
-    s->mouse_area = (struct mp_rect){x0, y0, x1, y1};
-    s->mouse_area_set = x0 != x1 && y0 != y1;
+    struct mp_rect new_area = {x0, y0, x1, y1};
+    bool new_set = x0 != x1 && y0 != y1;
+    if (s->mouse_area_set != new_set ||
+        (new_set && (s->mouse_area.x0 != x0 || s->mouse_area.y0 != y0 ||
+                     s->mouse_area.x1 != x1 || s->mouse_area.y1 != y1)))
+    {
+        s->mouse_area = new_area;
+        s->mouse_area_set = new_set;
+        mp_input_wakeup(ictx);
+    }
     input_unlock(ictx);
 }
 
