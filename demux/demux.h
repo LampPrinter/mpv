@@ -221,6 +221,7 @@ struct demuxer_params {
     int stream_flags;
     struct stream *external_stream; // if set, use this, don't open or close streams
     bool allow_playlist_create;
+    bool has_initial_seek; // caller will immediately seek past start (e.g. --start=+X)
     // result
     bool demuxer_failed;
 };
@@ -309,6 +310,7 @@ int demux_read_packet_async(struct sh_stream *sh, struct demux_packet **out_pkt)
 int demux_read_packet_async_until(struct sh_stream *sh, double min_pts,
                                   struct demux_packet **out_pkt);
 bool demux_stream_is_selected(struct sh_stream *stream);
+bool demux_stream_keep_packets(struct sh_stream *stream);
 bool demux_stream_eof_is_lazy(struct sh_stream *stream);
 bool demux_stream_has_packets(struct sh_stream *stream);
 void demux_set_stream_wakeup_cb(struct sh_stream *sh,

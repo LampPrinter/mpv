@@ -78,6 +78,7 @@ struct curl_open_args {
 
 struct curl_opts {
     bool enabled;
+    bool fresh_connect;
     int http_version;
     int max_redirects;
     int max_retries;
@@ -100,6 +101,7 @@ struct curl_opts {
 const struct m_sub_options curl_conf = {
     .opts = (const struct m_option[]) {
         {"enabled", OPT_BOOL(enabled)},
+        {"fresh-connect", OPT_BOOL(fresh_connect)},
         {"http-version", OPT_CHOICE(http_version,
             {"auto", CURL_HTTP_VERSION_NONE},
             {"1.0", CURL_HTTP_VERSION_1_0},
@@ -146,7 +148,9 @@ static const struct curl_scheme *curl_scheme_lookup(bstr url)
 struct curl_ctx {
     mp_thread thread;
     struct mp_dispatch_queue *dispatch;
+    mp_mutex multi_mtx;
     CURLM *multi;
+    int active_handles;
     bool exit;
 
     // Set when libcurl cannot be used anymore.
@@ -179,9 +183,11 @@ struct priv {
     uint64_t request_start;    // absolute byte position of next request
     uint64_t request_received; // bytes received in the current request
     uint64_t request_end;      // exclusive byte cap (0 = unbounded)
+    uint64_t adaptive_chunk_size; // bounded initial HTTP range on open/seek, then 0 (unbounded)
     int retry_count;           // consecutive failed attempts at request_start
     bool active;               // handle is currently active in the multi
     bool finished;             // current request has reached EOF
+    bool deferred_request;     // HTTP/1.1 next bounded chunk deferred until buffer drains
     int64_t reply_end;         // inclusive end of the reply's byte range, -1 if none
     bool reply_rejected;       // reply is unusable, its body is dropped
 
@@ -229,6 +235,18 @@ static void run_cmd(void *arg)
     struct curl_ctx *ctx = c->ctx;
     switch (c->kind) {
     case CMD_ADD:
+        if (c->p->opts->fresh_connect && ctx->active_handles == 0 && ctx->multi) {
+            CURLM *fresh_multi = curl_multi_init();
+            if (fresh_multi) {
+                curl_multi_setopt(fresh_multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+                mp_mutex_lock(&ctx->multi_mtx);
+                CURLM *old_multi = ctx->multi;
+                ctx->multi = fresh_multi;
+                mp_mutex_unlock(&ctx->multi_mtx);
+                curl_multi_cleanup(old_multi);
+                MP_VERBOSE(c->p, "flushed idle curl connection pool for fresh route\n");
+            }
+        }
         MP_TRACE(c->p, "starting curl request at %" PRIu64 "\n", c->p->request_start);
         start_request(c->p);
         break;
@@ -237,37 +255,88 @@ static void run_cmd(void *arg)
             MP_TRACE(c->p, "removing curl handle\n");
             curl_multi_remove_handle(ctx->multi, c->p->curl);
             c->p->active = false;
+            ctx->active_handles--;
         }
         break;
-    case CMD_UNPAUSE:
-        // The consumer freed enough buffer space. Clear the pause flag and
-        // resume the transfer.
+    case CMD_UNPAUSE: {
+        // The consumer freed enough buffer space. Clear pause/deferred flags
+        // and resume the transfer or kick off the next bounded HTTP/1.1 chunk.
         mp_mutex_lock(&c->p->mtx);
-        MP_TRACE(c->p, "resuming curl transfer\n");
+        bool was_paused = c->p->paused;
+        bool was_deferred = c->p->deferred_request;
         c->p->paused = false;
+        c->p->deferred_request = false;
         mp_mutex_unlock(&c->p->mtx);
-        curl_easy_pause(c->p->curl, CURLPAUSE_CONT);
+        if (was_paused && c->p->active) {
+            MP_TRACE(c->p, "resuming curl transfer\n");
+            curl_easy_pause(c->p->curl, CURLPAUSE_CONT);
+        } else if (was_deferred && !c->p->active && !c->p->finished && !c->p->stream_error) {
+            MP_TRACE(c->p, "starting deferred HTTP/1.1 chunk at %" PRIu64 "\n",
+                     c->p->request_start);
+            start_request(c->p);
+        }
         break;
-    case CMD_SEEK:
+    }
+    case CMD_SEEK: {
         MP_TRACE(c->p, "seeking to %" PRIu64 "\n", c->pos);
+        mp_mutex_lock(&c->p->mtx);
+        if (c->drop && c->p->probed && !c->p->stream_error &&
+            !c->p->reply_rejected && !mp_icy_active(c->p->icy) &&
+            (c->p->active || c->p->finished || c->p->deferred_request))
+        {
+            uint64_t buf_end = c->p->request_start + c->p->request_received;
+            if (buf_end >= c->p->count) {
+                uint64_t buf_start = buf_end - c->p->count;
+                if (c->pos >= 0 && (uint64_t)c->pos >= buf_start &&
+                    (uint64_t)c->pos <= buf_end)
+                {
+                    size_t skip = (uint64_t)c->pos - buf_start;
+                    c->p->head = (c->p->head + skip) % c->p->buffer_size;
+                    c->p->count -= skip;
+                    bool enough_space = !c->p->stream_eof &&
+                                        c->p->buffer_size - c->p->count >= c->p->buffer_size / 2;
+                    bool unpause = c->p->paused && enough_space;
+                    bool kick_deferred = c->p->deferred_request && enough_space;
+                    if (unpause)
+                        c->p->paused = false;
+                    if (kick_deferred)
+                        c->p->deferred_request = false;
+                    size_t left = c->p->count;
+                    mp_cond_broadcast(&c->p->cond);
+                    mp_mutex_unlock(&c->p->mtx);
+                    if (unpause && c->p->active)
+                        curl_easy_pause(c->p->curl, CURLPAUSE_CONT);
+                    else if (kick_deferred && !c->p->active && !c->p->finished)
+                        start_request(c->p);
+                    MP_TRACE(c->p, "seek satisfied from curl buffer (skipped %zu bytes, %zu left)\n",
+                             skip, left);
+                    break;
+                }
+            }
+        }
+        mp_mutex_unlock(&c->p->mtx);
         if (c->p->active) {
             curl_multi_remove_handle(ctx->multi, c->p->curl);
             c->p->active = false;
+            ctx->active_handles--;
         }
         mp_mutex_lock(&c->p->mtx);
         if (c->drop)
             c->p->head = c->p->tail = c->p->count = 0;
         c->p->paused = false;
+        c->p->deferred_request = false;
         c->p->stream_eof = false;
         c->p->stream_error = false;
         mp_cond_broadcast(&c->p->cond);
         mp_mutex_unlock(&c->p->mtx);
         c->p->request_start = c->pos;
         c->p->request_received = 0;
+        c->p->adaptive_chunk_size = 2 << 20;
         c->p->retry_count = 0;
         c->p->finished = false;
         start_request(c->p);
         break;
+    }
     case CMD_EXIT:
         ctx->exit = true;
         mp_dispatch_interrupt(ctx->dispatch);
@@ -299,7 +368,10 @@ static void cmd_sync(struct priv *p, enum cmd_kind kind, int64_t pos, bool drop)
 static void curl_wakeup(void *arg)
 {
     struct curl_ctx *ctx = arg;
-    curl_multi_wakeup(ctx->multi);
+    mp_mutex_lock(&ctx->multi_mtx);
+    if (ctx->multi)
+        curl_multi_wakeup(ctx->multi);
+    mp_mutex_unlock(&ctx->multi_mtx);
 }
 
 static void set_failed(struct curl_ctx *ctx, const char *error)
@@ -323,8 +395,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
 
     CURLcode res = curl_global_init(CURL_GLOBAL_ALL);
     if (res == CURLE_OK) {
-        ctx->multi = curl_multi_init();
-        if (!ctx->multi) {
+        CURLM *multi = curl_multi_init();
+        mp_mutex_lock(&ctx->multi_mtx);
+        ctx->multi = multi;
+        mp_mutex_unlock(&ctx->multi_mtx);
+        if (!multi) {
             res = CURLE_OUT_OF_MEMORY;
             curl_global_cleanup();
         }
@@ -367,6 +442,7 @@ static MP_THREAD_VOID curl_thread(void *arg)
             mp_assert(p);
             curl_multi_remove_handle(ctx->multi, msg->easy_handle);
             p->active = false;
+            ctx->active_handles--;
             on_done(p, msg->data.result);
         }
 
@@ -374,7 +450,11 @@ static MP_THREAD_VOID curl_thread(void *arg)
     }
 
     if (ctx->multi) {
-        curl_multi_cleanup(ctx->multi);
+        mp_mutex_lock(&ctx->multi_mtx);
+        CURLM *old_multi = ctx->multi;
+        ctx->multi = NULL;
+        mp_mutex_unlock(&ctx->multi_mtx);
+        curl_multi_cleanup(old_multi);
         curl_global_cleanup();
     }
     MP_THREAD_RETURN();
@@ -386,12 +466,14 @@ static void mp_curl_destroy(void *ptr)
     struct cmd c = { .kind = CMD_EXIT, .ctx = ctx };
     mp_dispatch_run(ctx->dispatch, run_cmd, &c);
     mp_thread_join(ctx->thread);
+    mp_mutex_destroy(&ctx->multi_mtx);
 }
 
 void mp_curl_global_init(struct mpv_global *global)
 {
     struct curl_ctx *ctx = talloc_zero(global, struct curl_ctx);
     talloc_set_destructor(ctx, mp_curl_destroy);
+    mp_mutex_init(&ctx->multi_mtx);
     ctx->dispatch = mp_dispatch_create(ctx);
     global->curl = ctx;
     mp_require(!mp_thread_create(&ctx->thread, curl_thread, ctx));
@@ -707,6 +789,22 @@ static bool is_recoverable_error(CURLcode code)
     case CURLE_GOT_NOTHING:
     case CURLE_COULDNT_CONNECT:
     case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_HTTP2:
+    case CURLE_HTTP2_STREAM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The server was reached, so the same request may get through.
+static bool is_dropped_connection(CURLcode code)
+{
+    switch (code) {
+    case CURLE_RECV_ERROR:
+    case CURLE_SEND_ERROR:
+    case CURLE_GOT_NOTHING:
     case CURLE_HTTP2:
     case CURLE_HTTP2_STREAM:
         return true;
@@ -751,8 +849,14 @@ static void start_request(struct priv *p)
     uint64_t start = p->request_start;
 
     bool ranged = !p->probed || p->seekable;
-    bool chunked = ranged && p->opts->max_request_size > 0;
     bool capped = ranged && p->request_end > 0;
+    uint64_t max_req = p->opts->max_request_size;
+    if (max_req == 0 && p->scheme->proto == MP_CURL_PROTO_HTTP &&
+        ranged && !capped && p->probed && p->content_size > (2 << 20))
+    {
+        max_req = p->adaptive_chunk_size;
+    }
+    bool chunked = ranged && max_req > 0;
 
     bool past_size = p->seekable && p->content_size >= 0 && start >= p->content_size;
     bool past_end = capped && start >= p->request_end;
@@ -769,7 +873,7 @@ static void start_request(struct priv *p)
     if (chunked || capped) {
         uint64_t end = UINT64_MAX;
         if (chunked)
-            end = start + p->opts->max_request_size - 1;
+            end = start + max_req - 1;
         if (p->content_size > 0)
             end = MPMIN(end, p->content_size - 1);
         if (capped)
@@ -787,6 +891,14 @@ static void start_request(struct priv *p)
         return;
     }
 
+    long fresh = ((p->opts->fresh_connect && !p->probed) || p->retry_count > 0) ? 1L : 0L;
+    if (!check_setopt(p, "CURLOPT_FRESH_CONNECT",
+                      curl_easy_setopt(p->curl, CURLOPT_FRESH_CONNECT, fresh)))
+    {
+        request_failed(p);
+        return;
+    }
+
     p->request_received = 0;
     p->reply_end = -1;
     p->reply_rejected = false;
@@ -797,6 +909,7 @@ static void start_request(struct priv *p)
         return;
     }
     p->active = true;
+    p->ctx->active_handles++;
 }
 
 static void log_curl_error(struct priv *p, const char *what, CURLcode code)
@@ -818,7 +931,21 @@ static void on_done(struct priv *p, CURLcode code)
     bool aborted = atomic_load_explicit(&p->aborted, memory_order_relaxed);
 
     if (!p->probed) {
-        // Connection died before any headers arrived.
+        // Connection died before any headers arrived. Nothing was read yet,
+        // so the same request can be sent again (forcing a fresh socket on retry,
+        // including when a reused keep-alive socket timed out after a route change).
+        long num_connects = 0;
+        curl_easy_getinfo(p->curl, CURLINFO_NUM_CONNECTS, &num_connects);
+        bool stale_reuse = (code == CURLE_OPERATION_TIMEDOUT && num_connects == 0);
+        if (!aborted && (is_dropped_connection(code) || stale_reuse) &&
+            p->retry_count < p->opts->max_retries)
+        {
+            p->retry_count++;
+            MP_WARN(p, "%s, retrying (#%d)\n", curl_easy_strerror(code),
+                    p->retry_count);
+            start_request(p);
+            return;
+        }
         if (code != CURLE_OK && !aborted)
             log_curl_error(p, "error", code);
         mp_mutex_lock(&p->mtx);
@@ -866,6 +993,41 @@ static void on_done(struct priv *p, CURLcode code)
                        p->request_start);
                 goto error;
             }
+            long http_ver = 0;
+            if (p->scheme->proto == MP_CURL_PROTO_HTTP)
+                curl_easy_getinfo(p->curl, CURLINFO_HTTP_VERSION, &http_ver);
+            bool is_http1 = p->scheme->proto == MP_CURL_PROTO_HTTP &&
+                            (http_ver == CURL_HTTP_VERSION_1_0 ||
+                             http_ver == CURL_HTTP_VERSION_1_1);
+            if (p->opts->max_request_size == 0) {
+                if (is_http1) {
+                    // On HTTP/1.1 (e.g. Plex), aborting an active unbounded GET
+                    // mid-body forces libcurl to tear down TCP+TLS. Keep chunks
+                    // bounded (2 MiB on open/seek -> 4 MiB steady) and defer
+                    // when the ring buffer is full so seeks hit warm idle sockets.
+                    uint64_t steady = MPMIN((uint64_t)p->buffer_size, (uint64_t)(4 << 20));
+                    p->adaptive_chunk_size = MPMAX(steady, (uint64_t)(2 << 20));
+                } else if (p->adaptive_chunk_size > 0) {
+                    // HTTP/2 & HTTP/3 use RST_STREAM without closing TCP+TLS;
+                    // switch to unbounded after the initial 2 MiB chunk.
+                    p->adaptive_chunk_size = 0;
+                }
+            }
+            if (is_http1) {
+                mp_mutex_lock(&p->mtx);
+                size_t free_space = p->buffer_size - p->count;
+                uint64_t next_chunk = p->opts->max_request_size
+                                      ? p->opts->max_request_size
+                                      : p->adaptive_chunk_size;
+                if (p->count > 0 &&
+                    free_space < MPMIN((size_t)next_chunk, p->buffer_size / 2))
+                {
+                    p->deferred_request = true;
+                    mp_mutex_unlock(&p->mtx);
+                    return;
+                }
+                mp_mutex_unlock(&p->mtx);
+            }
             start_request(p);
             return;
         }
@@ -908,8 +1070,8 @@ static void on_cancel(void *ctx)
     mp_mutex_lock(&p->mtx);
     mp_cond_broadcast(&p->cond);
     mp_mutex_unlock(&p->mtx);
-    if (p->ctx && p->ctx->multi)
-        curl_multi_wakeup(p->ctx->multi);
+    if (p->ctx)
+        curl_wakeup(p->ctx);
 }
 
 // Configuration and initial setup
@@ -976,6 +1138,10 @@ static bool setup_curl(struct priv *p)
         SETOPT(CURLOPT_HSTS_CTRL, (long)CURLHSTS_ENABLE);
     SETOPT(CURLOPT_TCP_KEEPALIVE, 1L);
     SETOPT(CURLOPT_CONNECTTIMEOUT_MS, (long)(p->opts->connect_timeout * 1000));
+    if (p->net_opts->timeout > 0) {
+        SETOPT(CURLOPT_LOW_SPEED_LIMIT, 1L);
+        SETOPT(CURLOPT_LOW_SPEED_TIME, (long)ceil(p->net_opts->timeout));
+    }
 
     if (p->net_opts->useragent && p->net_opts->useragent[0])
         SETOPT(CURLOPT_USERAGENT, p->net_opts->useragent);
@@ -1045,6 +1211,14 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
     while (p->count == 0 && !p->stream_eof && !p->stream_error &&
            !atomic_load_explicit(&p->aborted, memory_order_relaxed))
     {
+        if (p->deferred_request) {
+            mp_mutex_unlock(&p->mtx);
+            cmd_async(p, CMD_UNPAUSE);
+            mp_mutex_lock(&p->mtx);
+            if (p->count > 0 || p->stream_eof || p->stream_error ||
+                atomic_load_explicit(&p->aborted, memory_order_relaxed))
+                break;
+        }
         mp_cond_wait(&p->cond, &p->mtx);
     }
 
@@ -1057,7 +1231,8 @@ static int curl_fill_buffer(struct stream *s, void *buffer, int max_len)
         p->count -= copy;
     }
 
-    bool unpause = p->paused && !p->stream_eof && !p->stream_error &&
+    bool unpause = (p->paused || p->deferred_request) && !p->stream_eof &&
+                   !p->stream_error &&
                    p->buffer_size - p->count >= p->buffer_size / 2;
 
     mp_mutex_unlock(&p->mtx);
@@ -1162,6 +1337,7 @@ static int curl_open(stream_t *s, const struct stream_open_args *args)
     // Only supported URLs are supposed to reach here.
     mp_assert(p->scheme);
     p->content_size = -1;
+    p->adaptive_chunk_size = 0;
     p->buffer_size = p->opts->buffer_size;
     p->buffer = talloc_size(p, p->buffer_size);
     p->icy = mp_icy_new(p);

@@ -20,6 +20,7 @@
 
 #include "common/common.h"
 #include "common/msg.h"
+#include "osdep/threads.h"
 
 #include "demux.h"
 #include "timeline.h"
@@ -373,10 +374,109 @@ drop:
     talloc_free(pkt);
 }
 
+struct parallel_open_job {
+    struct demuxer *demuxer;
+    struct virtual_source *src;
+    struct segment *seg;
+    struct demuxer *res;
+    mp_thread thread;
+    bool spawned;
+};
+
+static MP_THREAD_VOID parallel_open_worker(void *arg)
+{
+    struct parallel_open_job *job = arg;
+    struct demuxer_params params = {
+        .init_fragment = job->src->tl->init_fragment,
+        .skip_lavf_probing = job->src->tl->dash,
+        .stream_flags = job->demuxer->stream_origin,
+        .depth = job->demuxer->depth + 1,
+    };
+    job->res = demux_open_url(job->seg->url, &params,
+                              job->demuxer->cancel, job->demuxer->global);
+    MP_THREAD_RETURN();
+}
+
+static void parallel_open_segments(struct demuxer *demuxer,
+                                   struct virtual_source **srcs,
+                                   struct segment **segs, int count)
+{
+    if (count < 2)
+        return;
+    struct parallel_open_job jobs[16];
+    int n = MPMIN(count, (int)MP_ARRAY_SIZE(jobs));
+    for (int i = 0; i < n; i++) {
+        jobs[i] = (struct parallel_open_job){
+            .demuxer = demuxer,
+            .src = srcs[i],
+            .seg = segs[i],
+        };
+    }
+    for (int i = 1; i < n; i++) {
+        if (mp_thread_create(&jobs[i].thread, parallel_open_worker, &jobs[i]) == 0)
+            jobs[i].spawned = true;
+    }
+    parallel_open_worker(&jobs[0]);
+    for (int i = 1; i < n; i++) {
+        if (!jobs[i].spawned)
+            parallel_open_worker(&jobs[i]);
+    }
+    for (int i = 1; i < n; i++) {
+        if (jobs[i].spawned)
+            mp_thread_join(jobs[i].thread);
+    }
+    for (int i = 0; i < n; i++) {
+        struct segment *seg = jobs[i].seg;
+        seg->d = jobs[i].res;
+        if (!seg->d && !demux_cancel_test(demuxer)) {
+            MP_ERR(demuxer, "failed to load segment\n");
+            seg->load_failed = true;
+        }
+        if (seg->d)
+            update_slave_stats(demuxer, seg->d);
+        associate_streams(demuxer, jobs[i].src, seg);
+    }
+}
+
+struct parallel_seek_job {
+    struct demuxer *d;
+    double pts;
+    int flags;
+    mp_thread thread;
+    bool spawned;
+};
+
+static MP_THREAD_VOID parallel_seek_worker(void *arg)
+{
+    struct parallel_seek_job *job = arg;
+    demux_seek(job->d, job->pts, job->flags);
+    MP_THREAD_RETURN();
+}
+
 static bool d_read_packet(struct demuxer *demuxer, struct demux_packet **out_pkt)
 {
     struct priv *p = demuxer->priv;
     struct virtual_source *src = NULL;
+
+    // Parallelize initial lazy segment opens across selected delay_open sources
+    // (e.g. YouTube separate video + audio streams) to cut one full HTTPS+probe RTT.
+    struct virtual_source *open_srcs[16];
+    struct segment *open_segs[16];
+    int num_open = 0;
+    for (int x = 0; x < p->num_sources && num_open < 16; x++) {
+        struct virtual_source *cur = p->sources[x];
+        if (!cur->any_selected || cur->eof_reached || cur->current ||
+            cur->num_segments <= 0)
+            continue;
+        struct segment *seg0 = cur->segments[0];
+        if (seg0 && !seg0->d && !seg0->load_failed) {
+            open_srcs[num_open] = cur;
+            open_segs[num_open] = seg0;
+            num_open++;
+        }
+    }
+    if (num_open >= 2)
+        parallel_open_segments(demuxer, open_srcs, open_segs, num_open);
 
     for (int x = 0; x < p->num_sources; x++) {
         struct virtual_source *cur = p->sources[x];
@@ -457,6 +557,111 @@ static void d_seek(struct demuxer *demuxer, double seek_pts, int flags)
 
     if (!has_slaves)
         master = NULL;
+
+    // Pre-open all lazy target segments across selected sources in parallel
+    // (cuts ~100-300ms when opening YouTube/EDL streams with an initial seek).
+    {
+        struct virtual_source *open_srcs[16];
+        struct segment *open_segs[16];
+        int num_open = 0;
+        for (int x = 0; x < p->num_sources && num_open < 16; x++) {
+            struct virtual_source *src = p->sources[x];
+            if (!src->any_selected || src->num_segments <= 0)
+                continue;
+            struct segment *seg = src->segments[src->num_segments - 1];
+            for (int n = 0; n < src->num_segments; n++) {
+                if (seek_pts < src->segments[n]->end) {
+                    seg = src->segments[n];
+                    break;
+                }
+            }
+            if (seg && !seg->d && !seg->load_failed) {
+                open_srcs[num_open] = src;
+                open_segs[num_open] = seg;
+                num_open++;
+            }
+        }
+        if (num_open >= 2)
+            parallel_open_segments(demuxer, open_srcs, open_segs, num_open);
+    }
+
+    // For exact (SEEK_HR) seeks, all selected sources target the same exact PTS
+    // without coarse keyframe snapping, so we can seek them in parallel.
+    if (flags & SEEK_HR) {
+        struct demuxer **seek_demuxers = NULL;
+        int num_demuxers = 0;
+        for (int x = 0; x < p->num_sources; x++) {
+            struct virtual_source *src = p->sources[x];
+            if (!src->any_selected || src->num_segments <= 0)
+                continue;
+            struct segment *new = src->segments[src->num_segments - 1];
+            for (int n = 0; n < src->num_segments; n++) {
+                if (seek_pts < src->segments[n]->end) {
+                    new = src->segments[n];
+                    break;
+                }
+            }
+            if (src->current && src->current->d)
+                update_slave_stats(demuxer, src->current->d);
+            src->current = new;
+            reopen_lazy_segments(demuxer, src);
+            src->dts = MP_NOPTS_VALUE;
+            TA_FREEP(&src->next);
+            for (int n = 0; n < src->num_streams; n++)
+                src->streams[n]->eos_packets = 0;
+            src->eof_reached = false;
+            src->eos_packets = 0;
+            if (!new->d)
+                continue;
+            if (!src->no_clip)
+                demux_set_ts_offset(new->d, new->start - new->d_start);
+            else if (src->rebase)
+                demux_set_ts_offset(new->d, new->start - new->d->start_time);
+            bool dup = false;
+            for (int j = 0; j < num_demuxers; j++) {
+                if (seek_demuxers[j] == new->d) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+                MP_TARRAY_APPEND(NULL, seek_demuxers, num_demuxers, new->d);
+        }
+        reselect_streams(demuxer);
+        struct parallel_seek_job seek_jobs[16];
+        int num_seeks = 0;
+        for (int j = 0; j < num_demuxers; j++) {
+            if (num_seeks < (int)MP_ARRAY_SIZE(seek_jobs)) {
+                seek_jobs[num_seeks++] = (struct parallel_seek_job){
+                    .d = seek_demuxers[j],
+                    .pts = seek_pts,
+                    .flags = flags,
+                };
+            } else {
+                demux_seek(seek_demuxers[j], seek_pts, flags);
+            }
+        }
+        talloc_free(seek_demuxers);
+        if (num_seeks >= 2) {
+            for (int j = 1; j < num_seeks; j++) {
+                if (mp_thread_create(&seek_jobs[j].thread, parallel_seek_worker,
+                                     &seek_jobs[j]) == 0)
+                    seek_jobs[j].spawned = true;
+            }
+            parallel_seek_worker(&seek_jobs[0]);
+            for (int j = 1; j < num_seeks; j++) {
+                if (!seek_jobs[j].spawned)
+                    parallel_seek_worker(&seek_jobs[j]);
+            }
+            for (int j = 1; j < num_seeks; j++) {
+                if (seek_jobs[j].spawned)
+                    mp_thread_join(seek_jobs[j].thread);
+            }
+        } else if (num_seeks == 1) {
+            demux_seek(seek_jobs[0].d, seek_jobs[0].pts, seek_jobs[0].flags);
+        }
+        return;
+    }
 
     if (master) {
         seek_source(demuxer, master, seek_pts, flags);
